@@ -1,4 +1,3 @@
-tf32: True
 mixed_precision: bf16
 resume: True
 disable_tqdm: False

@@ -1,6 +1,6 @@
 train:
-  num_workers: 4
-  batch_size: 64
+  num_workers: 8
+  batch_size: 28
   shuffle: True
   pin_memory: True
   persistent_workers: False

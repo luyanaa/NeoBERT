@@ -2,7 +2,7 @@ defaults:
   - tokenizer: google
   - model: 
     - neobert
-    - 250M-opt
+    - 120M
   - optimizer: adamw
   - scheduler: cosine_decay
   - dataset: contrastive

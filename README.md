@@ -2,86 +2,43 @@
 
 ## Description
 
-NeoBERT is a **next-generation encoder** model for English text representation, pre-trained from scratch on the RefinedWeb dataset. NeoBERT integrates state-of-the-art advancements in architecture, modern data, and optimized pre-training methodologies. It is designed for seamless adoption: it serves as a plug-and-play replacement for existing base models, relies on an **optimal depth-to-width ratio**, and leverages an extended context length of **4,096 tokens**. Despite its compact 250M parameter footprint, it is the most efficient model of its kind and achieves **state-of-the-art results** on the massive MTEB benchmark, outperforming BERT large, RoBERTa large, NomicBERT, and ModernBERT under identical fine-tuning conditions. 
+This repository is a fork of the original [NeoBERT](https://arxiv.org/abs/2502.19587) (a **next-generation encoder** model for English text representation, pre-trained from scratch on the RefinedWeb dataset), providing a baseline for training an Encoder-only model on NVIDIA Volta and Turing GPUs (for example, V100 16G, 2080Ti 11G or 22G, and T10 16G, as [GPU Benchmark from Lambda](https://lambda.ai/gpu-benchmarks) shows that V100 16G has a comparable performance to 3090 24G on BERT-base in FP16 AMP training) as well as AMD Radeon Instinct MI100 (known to fail in some [FlashAttention bf16 tests](https://github.com/Dao-AILab/flash-attention/issues/707#issuecomment-2194686217)). Accelerate and DeepSpeed are heavily utilized (based on the original NeoBERT configuration) for multi-GPU and resource-efficient training.
 
-- Paper: [paper](https://arxiv.org/abs/2502.19587)
-- Model: [huggingface](https://huggingface.co/chandar-lab/NeoBERT).
+The key changes (from NeoBERT) are:
+
+- Providing FlexAttention in addition to xformers Memory Efficient Attention (and FlashAttention), enabling more flexible bias at the same time.
+- Enabling FP16 AMP instead of BF16, disabling TF32 (both introduced since Ampere).
+- Using the wikibook dataset for rapid training.
+- Decreasing the parameter size to the original BERT-base or smaller configurations, which is enough for SOTA domain-specific encoder-only models (e.g., [WavLM](https://arxiv.org/abs/2110.13900), [ViT-B](https://arxiv.org/abs/2010.11929), and [DNABERT](https://academic.oup.com/bioinformatics/article/37/15/2112/6128680)).
+- Remove DeepSpeed Zero Stage 3 configuration since the model is further limited to 150M~, and the bandwidth is restricted compared to a modern GPU server. 
+
+The TODOs include:
+- Introducing DeepSpeed Zero CPU Offload on Stage 2.
+- Introducing options to control convolutional relative position embedding, gated relative position bias, etc.
+- Investigating [flex attention issue](https://github.com/pytorch/pytorch/issues/164813).
 
 ## Get started
 
-Ensure you have the following dependencies installed:
+Please fix "dataset" as [this issue](https://github.com/huggingface/datasets/issues/7693) has mentioned. 
 
 ```bash
-pip install transformers torch xformers==0.0.28.post3
-```
-
-If you would like to use sequence packing (un-padding), you will need to also install flash-attention:
-
-```bash
-pip install transformers torch xformers==0.0.28.post3 flash_attn
-```
-
-## How to use
-
-Load the model using Hugging Face Transformers:
-
-```python
-from transformers import AutoModel, AutoTokenizer
-
-model_name = "chandar-lab/NeoBERT"
-tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-model = AutoModel.from_pretrained(model_name, trust_remote_code=True)
-
-# Tokenize input text
-text = "NeoBERT is the most efficient model of its kind!"
-inputs = tokenizer(text, return_tensors="pt")
-
-# Generate embeddings
-outputs = model(**inputs)
-embedding = outputs.last_hidden_state[:, 0, :]
-print(embedding.shape)
+python preprocess.py
+accelerate launch --config_file conf/accelerate_deepspeed_zero2.yaml train.py model=[neobert,120M] 
 ```
 
 ## Features
 | **Feature**       | **NeoBERT**                             |
 |---------------------------|-----------------------------|
-| `Depth-to-width`        | 28 × 768  |
-| `Parameter count`           | 250M                        |
 | `Activation`               | SwiGLU                      |
 | `Positional embeddings`     | RoPE                        |
 | `Normalization`            | Pre-RMSNorm                 |
-| `Data Source`              | RefinedWeb                  |
-| `Data Size`                | 2.8 TB                       |
 | `Tokenizer`                | google/bert                 |
-| `Context length`    | 4,096                       |
+| `Context length`    | 1,024                       |
 | `MLM Masking Rate`             | 20%                         |
 | `Optimizer`                | AdamW                       |
 | `Scheduler`                | CosineDecay                 |
-| `Training Tokens`          | 2.1 T                        |
-| `Efficiency`               | FlashAttention              |
+| `Efficiency`               | Memory Efficient Attention -> FlexAttention |
 
-## License
+## License and Citation
 
-Model weights and code repository are licensed under the permissive MIT license.
-
-## Citation
-
-If you use this model in your research, please cite:
-
-```bibtex
-@misc{breton2025neobertnextgenerationbert,
-      title={NeoBERT: A Next-Generation BERT}, 
-      author={Lola Le Breton and Quentin Fournier and Mariam El Mezouar and Sarath Chandar},
-      year={2025},
-      eprint={2502.19587},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2502.19587}, 
-}
-```
-
-## Contact
-
-For questions, do not hesitate to reach out and open an issue on here or on our **[GitHub](https://github.com/chandar-lab/NeoBERT)**.
-
----
+Model weights and code repository are licensed under the permissive MIT license. Please refer to the original NeoBERT repo for further information. 
