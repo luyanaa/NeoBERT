@@ -160,6 +160,8 @@ class EEGMasker(nn.Module):
         self.extra_target_ratio = float(extra_target_ratio)
         self.last_ratio = 0.0
         self.last_channel_ratio = 0.0
+        self.last_actual_mask_ratio = 0.0
+        self.last_fully_masked_time_ratio = 0.0
         # Set by the channel-context mode; ``None`` means the reconstruction
         # objective should use the ordinary mask.
         self.last_reconstruct_mask: Optional[torch.Tensor] = None
@@ -564,55 +566,65 @@ class EEGMasker(nn.Module):
         if self.context_channels > 0:
             mask, reconstruct = self._channel_context_mask(valid, generator)
             self.last_reconstruct_mask = reconstruct
-            return mask
-
-        if self.channel_consistent:
+        elif self.channel_consistent:
             span = self._span_mask(
                 batch, times, channels, ratio, generator, device
             )
-            return self._ensure_visible(span & valid, valid, generator)
-
-        mirror, positions = self._resolve_geometry(
-            coords, valid, batch, channels, device
-        )
-        choice = torch.multinomial(
-            self.probs, batch, replacement=True, generator=generator
-        )
-        span = self._span_mask(
-            batch, times, channels, ratio, generator, device
-        )
-        channel = self._channel_mask(
-            batch, times, channels, channel_ratio, generator, device, valid
-        )
-        bilateral = self._bilateral_mask(
-            batch,
-            times,
-            channels,
-            channel_ratio,
-            generator,
-            device,
-            valid,
-            mirror=mirror,
-        )
-        spatial = self._spatial_mask(
-            batch,
-            times,
-            channels,
-            generator,
-            device,
-            valid,
-            positions=positions,
-        )
-        mask = torch.where(
-            (choice == 0)[:, None, None],
-            span,
-            torch.where(
-                (choice == 1)[:, None, None],
-                channel,
+            mask = self._ensure_visible(span & valid, valid, generator)
+        else:
+            mirror, positions = self._resolve_geometry(
+                coords, valid, batch, channels, device
+            )
+            choice = torch.multinomial(
+                self.probs, batch, replacement=True, generator=generator
+            )
+            span = self._span_mask(
+                batch, times, channels, ratio, generator, device
+            )
+            channel = self._channel_mask(
+                batch, times, channels, channel_ratio, generator, device, valid
+            )
+            bilateral = self._bilateral_mask(
+                batch,
+                times,
+                channels,
+                channel_ratio,
+                generator,
+                device,
+                valid,
+                mirror=mirror,
+            )
+            spatial = self._spatial_mask(
+                batch,
+                times,
+                channels,
+                generator,
+                device,
+                valid,
+                positions=positions,
+            )
+            mask = torch.where(
+                (choice == 0)[:, None, None],
+                span,
                 torch.where(
-                    (choice == 2)[:, None, None], bilateral, spatial
+                    (choice == 1)[:, None, None],
+                    channel,
+                    torch.where(
+                        (choice == 2)[:, None, None], bilateral, spatial
+                    ),
                 ),
-            ),
+            )
+            mask = self._ensure_visible(mask & valid, valid, generator)
+
+        valid_total = valid.sum().clamp_min(1)
+        self.last_actual_mask_ratio = float(
+            (mask & valid).sum().float() / valid_total.float()
         )
-        mask = mask & valid
-        return self._ensure_visible(mask, valid, generator)
+        valid_per_t = valid.sum(dim=-1)
+        has_valid_t = valid_per_t > 0
+        fully_masked_t = ((mask & valid).sum(dim=-1) == valid_per_t) & has_valid_t
+        self.last_fully_masked_time_ratio = float(
+            fully_masked_t.sum().float()
+            / has_valid_t.sum().clamp_min(1).float()
+        )
+        return mask

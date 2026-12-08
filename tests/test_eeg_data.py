@@ -320,3 +320,61 @@ def test_eeg_augment_preserves_invariants():
     assert out["valid"].any()
     torch.testing.assert_close(out["coords"][..., 3], sample["coords"][..., 3])
     assert not torch.allclose(out["coords"][..., :3], sample["coords"][..., :3])
+
+
+def test_template_coords_are_invariant_across_montages():
+    single = coords_from_names(["C3"])[0]
+    small = coords_from_names(["Fp1", "C3", "Cz", "O1"])[1]
+    full = coords_from_names(NAMES)
+    c3_idx = NAMES.index("C3")
+
+    torch.testing.assert_close(single, small, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(single, full[c3_idx], atol=1e-6, rtol=1e-6)
+
+
+def test_default_non_overlapping_patches_are_sample_disjoint():
+    record = make_record(channels=4, seconds=5.0, sfreq=256.0)
+    dataset = EEGWindowDataset([record], target_sfreq=256.0, preprocess=False)
+    assert dataset.patch_samples == 32
+    assert dataset.patch_stride == 32
+
+    # Verify target sample indices and visible sample indices never overlap.
+    sample = dataset[0]
+    times = sample["patches"].shape[0]
+    masked_t = {1, 5, 10}
+    target_samples = {
+        t * dataset.patch_stride + offset
+        for t in masked_t
+        for offset in range(dataset.patch_samples)
+    }
+    visible_samples = {
+        t * dataset.patch_stride + offset
+        for t in range(times)
+        if t not in masked_t
+        for offset in range(dataset.patch_samples)
+    }
+    assert target_samples.isdisjoint(visible_samples)
+
+
+def test_split_by_subject_prevents_subject_leakage():
+    from neobert.eeg.data import split_by_subject
+
+    records = [
+        make_record(channels=4, seconds=1.0, sfreq=64.0, subject_id=sid)
+        for sid in range(10)
+        for _ in range(2)
+    ]
+    train_r, val_r, test_r = split_by_subject(
+        records, val_fraction=0.2, test_fraction=0.2, seed=0
+    )
+    train_s = {r.subject_id for r in train_r}
+    val_s = {r.subject_id for r in val_r}
+    test_s = {r.subject_id for r in test_r}
+    assert train_s and val_s and test_s
+    assert train_s.isdisjoint(val_s)
+    assert train_s.isdisjoint(test_s)
+    assert val_s.isdisjoint(test_s)
+    assert len(train_r) + len(val_r) + len(test_r) == len(records)
+
+    with pytest.raises(ValueError, match="subject_id"):
+        split_by_subject([make_record(subject_id=-1)])

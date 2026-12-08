@@ -36,6 +36,7 @@ __all__ = [
     "EEGAugment",
     "EEGWindowDataset",
     "EEGCollator",
+    "split_by_subject",
     "build_dataloader",
     "load_edf",
 ]
@@ -155,6 +156,15 @@ _NAME_ALIASES = {
     "m2": "A2",
 }
 _TABLE_LOWER = {name.lower(): value for name, value in CHANNEL_3D_POSITIONS.items()}
+# Fixed template radius across the canonical 10-20/10-10/10-05 table so every
+# named electrode maps to the exact same physical coordinate regardless of
+# montage size or channel subsetting.
+_TEMPLATE_RADIUS = float(
+    torch.tensor(list(CHANNEL_3D_POSITIONS.values()), dtype=torch.float32)
+    .norm(dim=-1)
+    .mean()
+    .item()
+)
 
 
 def _canonical_name(name: str) -> Optional[str]:
@@ -206,9 +216,15 @@ def coords_from_names(
     channel_names: Sequence[str],
     strict: bool = True,
     head_radius: float = HEAD_RADIUS_M,
-    normalize: bool = True,
+    normalize: bool = False,
 ) -> torch.Tensor:
-    """Resolve 10-20 channel names to ``(channels, 4)`` metre coordinates."""
+    """Resolve 10-20/10-10/10-05 names to fixed ``(channels, 4)`` metre coords.
+
+    By default (``normalize=False``), template coordinates are scaled by the
+    fixed global template radius rather than re-centred per montage, so a given
+    physical electrode (e.g. ``C3``) keeps the exact same 3D coordinate across
+    1-channel, 19-channel, and 64-channel montages.
+    """
     if not channel_names:
         return torch.zeros(0, 4, dtype=torch.float32)
     xyz = []
@@ -226,9 +242,12 @@ def coords_from_names(
             + ", ".join(sorted(set(unknown)))
             + "; pass coords= explicitly or use strict=False"
         )
-    return canonicalize_coords(
-        torch.tensor(xyz, dtype=torch.float32), head_radius, normalize
-    )
+    tensor = torch.tensor(xyz, dtype=torch.float32)
+    if normalize:
+        return canonicalize_coords(tensor, head_radius, normalize=True)
+    out = torch.zeros(len(channel_names), 4, dtype=torch.float32)
+    out[:, :3] = tensor / _TEMPLATE_RADIUS * float(head_radius)
+    return out
 
 
 @dataclass
@@ -575,7 +594,7 @@ class EEGWindowDataset(Dataset):
         window_seconds: float = 5.0,
         window_stride_seconds: Optional[float] = None,
         patch_samples: int = 32,
-        patch_stride: int = 16,
+        patch_stride: int = 32,
         target_sfreq: float = 256.0,
         preprocess: bool = True,
         bandpass: Tuple[float, float] = (0.5, 45.0),
@@ -726,6 +745,58 @@ class EEGCollator:
         if self.augment is not None:
             out = self.augment(out)
         return out
+
+
+def split_by_subject(
+    records: Sequence[EEGRecord],
+    val_fraction: float = 0.1,
+    test_fraction: float = 0.1,
+    seed: int = 0,
+) -> Tuple[List[EEGRecord], List[EEGRecord], List[EEGRecord]]:
+    """Split EEG records strictly by ``subject_id`` with zero subject leakage.
+
+    Every record must carry a non-negative ``subject_id``; all records from the
+    same subject are placed in the same split.
+    """
+    if not 0.0 <= val_fraction < 1.0 or not 0.0 <= test_fraction < 1.0:
+        raise ValueError("split fractions must be in [0, 1)")
+    if val_fraction + test_fraction >= 1.0:
+        raise ValueError("val_fraction + test_fraction must be < 1.0")
+    if any(record.subject_id < 0 for record in records):
+        raise ValueError(
+            "split_by_subject requires non-negative subject_id on every record"
+        )
+    unique_subjects = sorted({record.subject_id for record in records})
+    n_subjects = len(unique_subjects)
+    if n_subjects == 0:
+        return [], [], []
+    generator = torch.Generator().manual_seed(int(seed))
+    perm = torch.randperm(n_subjects, generator=generator).tolist()
+    ordered = [unique_subjects[i] for i in perm]
+
+    n_test = int(round(n_subjects * test_fraction))
+    n_val = int(round(n_subjects * val_fraction))
+    if test_fraction > 0 and n_test == 0 and n_subjects >= 3:
+        n_test = 1
+    if val_fraction > 0 and n_val == 0 and n_subjects - n_test >= 2:
+        n_val = 1
+    while n_test + n_val >= n_subjects and (n_test > 0 or n_val > 0):
+        if n_val >= n_test and n_val > 0:
+            n_val -= 1
+        elif n_test > 0:
+            n_test -= 1
+
+    test_set = set(ordered[:n_test])
+    val_set = set(ordered[n_test : n_test + n_val])
+    train_records, val_records, test_records = [], [], []
+    for record in records:
+        if record.subject_id in test_set:
+            test_records.append(record)
+        elif record.subject_id in val_set:
+            val_records.append(record)
+        else:
+            train_records.append(record)
+    return train_records, val_records, test_records
 
 
 def build_dataloader(

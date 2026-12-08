@@ -465,3 +465,54 @@ def test_deepspeed_deferred_prepare_and_skipped_step_guard(tmp_path):
     assert trainer._prepared is True
     assert prepare_calls == [4]
     assert steps == 1
+
+
+def test_scheduler_reaches_final_ratio_at_decay_steps():
+    from neobert.scheduler import get_scheduler
+
+    param = torch.nn.Parameter(torch.ones(1))
+    opt = torch.optim.AdamW([param], lr=1.0)
+    sched = get_scheduler(
+        opt,
+        lr=1.0,
+        decay="cosine",
+        warmup_steps=10,
+        decay_steps=50,
+        final_ratio=0.1,
+    )
+    for _ in range(50):
+        opt.step()
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.1, abs=1e-4)
+
+
+def test_checkpoint_saves_mask_rng_and_tracks_actual_mask_ratio(tmp_path):
+    project = ProjectConfiguration(
+        str(tmp_path), automatic_checkpoint_naming=True, total_limit=1
+    )
+    accelerator = Accelerator(
+        cpu=True,
+        gradient_accumulation_steps=1,
+        mixed_precision="no",
+        project_config=project,
+    )
+    objective = make_objective()
+    optimizer = make_optimizer(objective)
+    scheduler = make_scheduler(optimizer)
+    trainer = EEGTrainer(
+        objective,
+        make_masker(),
+        make_schedule(),
+        optimizer,
+        scheduler,
+        accelerator,
+        output_dir=str(tmp_path),
+        max_steps=1,
+        log_interval=1,
+        save_steps=1,
+    )
+
+    trainer.fit(make_loader([make_batch()]))
+
+    assert (tmp_path / "mask_rng_rank0.pt").exists()
+    assert 0.0 < trainer.masker.last_actual_mask_ratio < 1.0

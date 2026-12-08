@@ -216,7 +216,9 @@ class SpatialAttention(nn.Module):
         if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
             query, key, value = query.float(), key.float(), value.float()
 
-        mask = _safe_key_mask(key_valid.reshape(batch * times, channels))
+        raw_mask = key_valid.reshape(batch * times, channels)
+        has_valid = raw_mask.any(dim=-1)
+        mask = _safe_key_mask(raw_mask)
         if self.legendre is None:
             attn_mask = mask[:, None, None, :]
         else:
@@ -243,6 +245,7 @@ class SpatialAttention(nn.Module):
                 attn_mask=attn_mask,
                 dropout_p=self.attn_dropout if self.training else 0.0,
             )
+        out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch * times, channels, hidden)
         return self.wo(out.reshape(batch, times, channels, hidden))
 
@@ -321,9 +324,9 @@ class TemporalAttention(nn.Module):
         if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
             query, key, value = query.float(), key.float(), value.float()
 
-        mask = _safe_key_mask(
-            key_valid.permute(0, 2, 1).reshape(batch * channels, times)
-        )
+        raw_mask = key_valid.permute(0, 2, 1).reshape(batch * channels, times)
+        has_valid = raw_mask.any(dim=-1)
+        mask = _safe_key_mask(raw_mask)
         if self.window > 0:
             # Windowed temporal attention, following S-CEReBrO
             # (arXiv:2607.27913, Sec. 3.2): each query attends to a fixed
@@ -370,6 +373,7 @@ class TemporalAttention(nn.Module):
                 attn_mask=attn_mask,
                 dropout_p=self.attn_dropout if self.training else 0.0,
             )
+        out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch * channels, times, hidden)
         out = out.reshape(batch, channels, times, hidden).permute(0, 2, 1, 3)
         return self.wo(out)
@@ -440,7 +444,9 @@ class FullAttention(nn.Module):
         if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
             query, key, value = query.float(), key.float(), value.float()
 
-        mask = _safe_key_mask(key_valid.reshape(batch, tokens))
+        raw_mask = key_valid.reshape(batch, tokens)
+        has_valid = raw_mask.any(dim=-1)
+        mask = _safe_key_mask(raw_mask)
         if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
             with torch.autocast(device_type="mps", enabled=False):
                 out = F.scaled_dot_product_attention(
@@ -458,6 +464,7 @@ class FullAttention(nn.Module):
                 attn_mask=mask[:, None, None, :],
                 dropout_p=self.attn_dropout if self.training else 0.0,
             )
+        out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch, tokens, hidden)
         return self.wo(out).reshape(batch, times, channels, hidden)
 
@@ -527,7 +534,9 @@ class QueryUnification(nn.Module):
     ) -> torch.Tensor:
         key = key.to(query.dtype)
         value = value.to(query.dtype)
+        has_valid = None
         if mask is not None:
+            has_valid = mask.any(dim=-1)
             mask = _safe_key_mask(mask)
         if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
             with torch.autocast(device_type="mps", enabled=False):
@@ -550,6 +559,8 @@ class QueryUnification(nn.Module):
                 ),
                 dropout_p=dropout if training else 0.0,
             )
+        if has_valid is not None:
+            out = out * has_valid[:, None, None, None].to(out.dtype)
         return out
 
     def forward(

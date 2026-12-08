@@ -416,3 +416,18 @@ def test_temporal_ssms_stay_finite_when_all_masked():
     ):
         out = ssm(x, coords, key_valid)
         assert torch.isfinite(out).all()
+
+
+def test_all_masked_attention_outputs_strict_zero():
+    x, coords, key_valid = make_inputs()
+    key_valid.zero_()
+
+    for module in (
+        SpatialAttention(HIDDEN, HEADS),
+        TemporalAttention(HIDDEN, HEADS),
+        TemporalAttention(HIDDEN, HEADS, window=2),
+        FullAttention(HIDDEN, HEADS),
+        QueryUnification(HIDDEN, HEADS, num_queries=3),
+    ):
+        out = module(x, coords, key_valid)
+        torch.testing.assert_close(out, torch.zeros_like(out))

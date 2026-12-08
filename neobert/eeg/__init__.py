@@ -28,10 +28,28 @@ from .heads import (
     make_patch_window,
     vicreg_loss,
 )
-from .data import EEGAugment
+from .data import EEGAugment, split_by_subject
 from .masking import EEGMasker, MaskSchedule, build_mirror_index
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective, representation_diagnostics
+from .preprocess import (
+    CHANNEL_BUCKET_BOUNDS,
+    CHANNEL_BUCKET_PAD_TARGETS,
+    DEFAULT_HELD_OUT_DATASETS,
+    ID_TO_REFERENCE,
+    REFERENCE_TO_ID,
+    REFERENCE_TYPES,
+    PreprocessConfig,
+    WindowQCResult,
+    apply_reference,
+    channel_bucket_id,
+    pack_valid_mask,
+    preprocess_and_qc,
+    resample_poly_signal,
+    sos_bandpass_notch,
+    sos_highpass,
+    unpack_valid_mask,
+)
 from .probe import (
     AttentiveProbe,
     ConstrainedLinear,
@@ -47,6 +65,15 @@ from .probe import (
     pool_features,
 )
 from .rope import AxisRoPE, apply_rotary
+from .shards import (
+    ID_TO_SPLIT,
+    SPLIT_TO_ID,
+    DistributedChannelBucketSampler,
+    ShardedEEGDataset,
+    ShardWriter,
+    build_sharded_dataloader,
+    verify_shard_corpus,
+)
 from .stem import PatchStem, SPDWhitening
 from .trainer import EEGTrainer, build_trainer, trainer
 
@@ -70,6 +97,30 @@ __all__ = [
     "representation_diagnostics",
     "EEGPretrainObjective",
     "EEGAugment",
+    "split_by_subject",
+    "REFERENCE_TYPES",
+    "REFERENCE_TO_ID",
+    "ID_TO_REFERENCE",
+    "DEFAULT_HELD_OUT_DATASETS",
+    "CHANNEL_BUCKET_BOUNDS",
+    "CHANNEL_BUCKET_PAD_TARGETS",
+    "channel_bucket_id",
+    "PreprocessConfig",
+    "WindowQCResult",
+    "sos_highpass",
+    "resample_poly_signal",
+    "sos_bandpass_notch",
+    "apply_reference",
+    "preprocess_and_qc",
+    "pack_valid_mask",
+    "unpack_valid_mask",
+    "SPLIT_TO_ID",
+    "ID_TO_SPLIT",
+    "ShardWriter",
+    "verify_shard_corpus",
+    "ShardedEEGDataset",
+    "DistributedChannelBucketSampler",
+    "build_sharded_dataloader",
     "AxisRoPE",
     "apply_rotary",
     "PatchStem",

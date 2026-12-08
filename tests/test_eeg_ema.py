@@ -145,3 +145,14 @@ def test_ema_target_resists_half_and_bfloat16_casts():
 
     target.to(dtype=torch.float16)
     assert target.module.weight.dtype == torch.float32
+
+
+def test_ema_preserves_sub_fp16_mantissa_bits_across_half_cast():
+    exact = 0.50000125
+    target = EMATarget(Tiny(exact, 0.0), momentum=0.999)
+    before = target.module.weight.detach().clone()
+
+    target.half()
+    target.bfloat16()
+
+    assert torch.equal(target.module.weight, before)

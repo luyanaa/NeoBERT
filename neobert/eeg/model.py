@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -434,8 +434,10 @@ class _CrossAttention(nn.Module):
         v = v.to(q.dtype)
 
         attn_mask = None
+        has_valid = None
         if key_valid is not None:
-            safe = key_valid | ~key_valid.any(dim=-1, keepdim=True)
+            has_valid = key_valid.any(dim=-1)
+            safe = key_valid | ~has_valid.unsqueeze(-1)
             attn_mask = safe[:, None, None, :]
 
         if q.device.type == "mps" and torch.is_autocast_enabled("mps"):
@@ -455,6 +457,8 @@ class _CrossAttention(nn.Module):
                 attn_mask=attn_mask,
                 dropout_p=self.attn_dropout if self.training else 0.0,
             )
+        if has_valid is not None:
+            out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(rows, num_q, hidden)
         return self.wo(out)
 
@@ -567,7 +571,8 @@ class LUNAEGNeoBERT(nn.Module):
         valid: Optional[torch.Tensor] = None,
         grid: Optional[Tuple[int, int]] = None,
         return_latents: bool = False,
-    ) -> Tuple[torch.Tensor, ...]:
+        output_layers: Optional[Sequence[int]] = None,
+    ) -> Tuple[Optional[torch.Tensor], ...]:
         """Encode on ``Q`` latents and decode per-channel states via 3D coords.
 
         Returns ``num_layers + 1`` hidden states of shape ``(B, T*C, H)`` (or
@@ -682,8 +687,18 @@ class LUNAEGNeoBERT(nn.Module):
         coord_q = coord_embed.reshape(
             batch * times, channels, self.config.hidden_size
         )
-        decoded_states = []
-        for state in all_latents:
+        num_states = len(all_latents)
+        if output_layers is not None:
+            decode_indices = {
+                (int(idx) + num_states) % num_states for idx in output_layers
+            }
+        else:
+            decode_indices = None
+        decoded_states: list[Optional[torch.Tensor]] = []
+        for idx, state in enumerate(all_latents):
+            if decode_indices is not None and idx not in decode_indices:
+                decoded_states.append(None)
+                continue
             decoded = self.channel_decoder(
                 coord_q,
                 state.reshape(

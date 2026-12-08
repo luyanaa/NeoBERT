@@ -67,17 +67,21 @@ class EMATarget(nn.Module):
         return self
 
     def _apply(self, fn, recurse: bool = True):
-        """Allow device transfers while keeping EMA master weights in fp32.
+        """Allow device transfers while preserving exact fp32 master weights.
 
-        DeepSpeed calls ``module.half()`` / ``module.bfloat16()`` across the
-        entire wrapped module at engine init; keeping floating-point tensors in
-        fp32 prevents momentum updates from quantising away under low precision.
+        Probe ``fn`` on an empty dummy tensor to discover any target device
+        without first casting EMA weights through fp16/bf16 (which would
+        permanently truncate fp32 mantissa bits).
         """
         def _keep_fp32(tensor: torch.Tensor) -> torch.Tensor:
-            out = fn(tensor)
-            if isinstance(out, torch.Tensor) and out.is_floating_point():
-                return out.float()
-            return out
+            if tensor.is_floating_point():
+                probe = fn(
+                    torch.empty(0, device=tensor.device, dtype=torch.float32)
+                )
+                if isinstance(probe, torch.Tensor):
+                    return tensor.to(device=probe.device, dtype=torch.float32)
+                return tensor.float()
+            return fn(tensor)
 
         return super()._apply(_keep_fp32, recurse=recurse)
 

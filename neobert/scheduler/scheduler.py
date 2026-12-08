@@ -46,11 +46,13 @@ def get_scheduler(
         schedulers.append(LambdaLR(optimizer, lr_lambda=lambda _: 1))
         milestones.append(constant_steps)
 
-    # Decay scheduler
+    # Decay scheduler runs for (decay_steps - decay_start) local steps inside
+    # SequentialLR, reaching eta_min exactly at global step decay_steps.
+    decay_duration = decay_steps - max(warmup_steps, constant_steps)
     schedulers.append(
-        CosineAnnealingLR(optimizer, T_max=decay_steps, eta_min=lr * final_ratio)
+        CosineAnnealingLR(optimizer, T_max=decay_duration, eta_min=lr * final_ratio)
         if decay == "cosine"
-        else LinearLR(optimizer, start_factor=1.0, end_factor=final_ratio, total_iters=decay_steps)
+        else LinearLR(optimizer, start_factor=1.0, end_factor=final_ratio, total_iters=decay_duration)
     )
 
     milestones.append(decay_steps)

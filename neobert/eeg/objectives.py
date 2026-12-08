@@ -450,10 +450,30 @@ class EEGPretrainObjective(nn.Module):
         return self
 
     def _apply(self, fn, recurse: bool = True):
-        super()._apply(fn, recurse=recurse)
-        # Keep ema_projection in fp32 even if DeepSpeed casts the objective.
-        if self.ema_projection is not None:
-            self.ema_projection.float()
+        # Move ema_projection without truncating fp32 mantissa bits through
+        # fp16/bf16 when DeepSpeed calls module.half() / module.bfloat16().
+        ema_proj = self._modules.pop("ema_projection", None)
+        try:
+            super()._apply(fn, recurse=recurse)
+            if ema_proj is not None:
+                def _keep_fp32(tensor: torch.Tensor) -> torch.Tensor:
+                    if tensor.is_floating_point():
+                        probe = fn(
+                            torch.empty(
+                                0, device=tensor.device, dtype=torch.float32
+                            )
+                        )
+                        if isinstance(probe, torch.Tensor):
+                            return tensor.to(
+                                device=probe.device, dtype=torch.float32
+                            )
+                        return tensor.float()
+                    return fn(tensor)
+
+                ema_proj._apply(_keep_fp32, recurse=recurse)
+        finally:
+            if ema_proj is not None:
+                self._modules["ema_projection"] = ema_proj
         return self
 
     @staticmethod

@@ -278,13 +278,26 @@ class EEGTrainer:
                 "lr": float(self.optimizer.param_groups[0]["lr"]),
                 "mask_ratio": self.last_ratios[0],
                 "channel_ratio": self.last_ratios[1],
+                "actual_mask_ratio": float(
+                    getattr(self.masker, "last_actual_mask_ratio", 0.0)
+                ),
+                "fully_masked_time_ratio": float(
+                    getattr(self.masker, "last_fully_masked_time_ratio", 0.0)
+                ),
                 "ema_momentum": self.last_momentum,
             }
         )
         self.accelerator.log(payload, step=self.global_step)
 
+    def _rng_path(self) -> str:
+        return os.path.join(
+            self.output_dir,
+            f"mask_rng_rank{self.accelerator.process_index}.pt",
+        )
+
     def _save_state(self) -> None:
         self.accelerator.save_state()
+        torch.save(self.generator.get_state().cpu(), self._rng_path())
         if self.accelerator.is_main_process:
             state = {
                 "step": self.global_step,
@@ -304,6 +317,12 @@ class EEGTrainer:
         if not os.path.exists(path) or not os.path.isdir(checkpoint_dir):
             return None
         self.accelerator.load_state()
+        rng_path = self._rng_path()
+        if os.path.exists(rng_path):
+            rng_state = torch.load(
+                rng_path, map_location="cpu", weights_only=True
+            )
+            self.generator.set_state(rng_state)
         with open(path) as handle:
             state = json.load(handle)
         self.global_step = int(state.get("step", 0))
@@ -326,6 +345,7 @@ class EEGTrainer:
             self._prepared = True
         else:
             dataloader = self.accelerator.prepare(dataloader)
+        resumed_loader = None
         if self.resume:
             state = self._load_state()
             if state is not None and state.get("micro_step"):
@@ -334,17 +354,26 @@ class EEGTrainer:
                 except TypeError:
                     length = None
                 if length:
-                    dataloader = self.accelerator.skip_first_batches(
-                        dataloader, int(state["micro_step"]) % length
-                    )
+                    skip = int(state["micro_step"]) % length
+                    if skip > 0:
+                        resumed_loader = self.accelerator.skip_first_batches(
+                            dataloader, skip
+                        )
 
         self.objective.train()
         self.accelerator.wait_for_everyone()
 
+        first_pass = True
         while self.global_step < self.max_steps:
             progressed = False
             step_before_pass = self.global_step
-            for batch in dataloader:
+            active_loader = (
+                resumed_loader
+                if (first_pass and resumed_loader is not None)
+                else dataloader
+            )
+            first_pass = False
+            for batch in active_loader:
                 if self.global_step >= self.max_steps:
                     break
                 progressed = True
