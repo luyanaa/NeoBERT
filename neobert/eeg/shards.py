@@ -708,6 +708,8 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
     - Exact deterministic mid-epoch resume via ``set_epoch`` + ``set_step_offset``.
     """
 
+    is_distributed_bucket_sampler: bool = True
+
     def __init__(
         self,
         dataset: ShardedEEGDataset,
@@ -718,6 +720,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         max_windows_per_subject: Optional[int] = 1440,
         dataset_alpha: float = 0.6,
         drop_last: bool = True,
+        allowed_buckets: Optional[Sequence[int]] = None,
     ) -> None:
         if world_size < 1 or not (0 <= rank < world_size):
             raise ValueError(f"invalid rank={rank} for world_size={world_size}")
@@ -732,11 +735,13 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 raise ValueError("bucket_batch_sizes must be >= 1")
             self.bucket_batch_sizes = {b: int(bucket_batch_sizes) for b in range(4)}
         else:
+            normalized_bs = {int(k): int(v) for k, v in bucket_batch_sizes.items()}
             self.bucket_batch_sizes = {
-                b: int(bucket_batch_sizes.get(b, 8)) for b in range(4)
+                b: int(normalized_bs.get(b, 8)) for b in range(4)
             }
             if any(v < 1 for v in self.bucket_batch_sizes.values()):
                 raise ValueError("all bucket batch sizes must be >= 1")
+        self.batch_size = self.bucket_batch_sizes[0]
 
         self.world_size = int(world_size)
         self.rank = int(rank)
@@ -746,13 +751,19 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         )
         self.dataset_alpha = float(dataset_alpha)
         self.drop_last = bool(drop_last)
+        self.allowed_buckets = (
+            None if allowed_buckets is None else frozenset(int(b) for b in allowed_buckets)
+        )
 
         # Pre-index rows by (bucket, dataset_id, canonical_subject_id).
         self._by_subject: Dict[Tuple[int, str, str], np.ndarray] = {}
         grouped: Dict[Tuple[int, str, str], List[int]] = defaultdict(list)
         for idx, row in enumerate(dataset.rows):
+            bucket = int(row["channel_bucket"])
+            if self.allowed_buckets is not None and bucket not in self.allowed_buckets:
+                continue
             key = (
-                int(row["channel_bucket"]),
+                bucket,
                 str(row["dataset_id"]),
                 str(row["canonical_subject_id"]),
             )
@@ -880,8 +891,10 @@ def build_sharded_dataloader(
     max_windows_per_subject: Optional[int] = 1440,
     dataset_alpha: float = 0.6,
     drop_last: bool = True,
+    allowed_buckets: Optional[Sequence[int]] = None,
     num_workers: int = 0,
     pin_memory: Optional[bool] = None,
+    prefetch_factor: Optional[int] = None,
     augment: Optional[EEGAugment] = None,
     **dataset_kwargs,
 ) -> DataLoader:
@@ -901,14 +914,17 @@ def build_sharded_dataloader(
         max_windows_per_subject=max_windows_per_subject,
         dataset_alpha=dataset_alpha,
         drop_last=drop_last,
+        allowed_buckets=allowed_buckets,
     )
     if pin_memory is None:
         pin_memory = torch.cuda.is_available()
-    return DataLoader(
-        dataset,
-        batch_sampler=sampler,
-        collate_fn=EEGCollator(),
-        num_workers=num_workers,
-        persistent_workers=num_workers > 0,
-        pin_memory=pin_memory,
-    )
+    loader_kwargs: Dict[str, Any] = {
+        "batch_sampler": sampler,
+        "collate_fn": EEGCollator(),
+        "num_workers": int(num_workers),
+        "persistent_workers": num_workers > 0,
+        "pin_memory": bool(pin_memory),
+    }
+    if num_workers > 0 and prefetch_factor is not None:
+        loader_kwargs["prefetch_factor"] = int(prefetch_factor)
+    return DataLoader(dataset, **loader_kwargs)

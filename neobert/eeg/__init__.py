@@ -32,6 +32,7 @@ from .data import EEGAugment, split_by_subject
 from .masking import EEGMasker, MaskSchedule, build_mirror_index
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective, representation_diagnostics
+from .pipeline import EEGDataConfig, build_pretrain_dataloaders, run_pretraining
 from .preprocess import (
     CHANNEL_BUCKET_BOUNDS,
     CHANNEL_BUCKET_PAD_TARGETS,
@@ -96,6 +97,9 @@ __all__ = [
     "EEGBatch",
     "representation_diagnostics",
     "EEGPretrainObjective",
+    "EEGDataConfig",
+    "build_pretrain_dataloaders",
+    "run_pretraining",
     "EEGAugment",
     "split_by_subject",
     "REFERENCE_TYPES",

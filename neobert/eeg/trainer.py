@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
@@ -58,6 +60,8 @@ class EEGTrainer:
         head_lr_scale: float = 1.0,
         head_group_indices: Optional[list] = None,
         autocast_dtype: Optional[torch.dtype] = None,
+        eval_interval: int = 0,
+        eval_max_batches: int = 50,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -65,6 +69,10 @@ class EEGTrainer:
             raise ValueError("log_interval must be >= 1")
         if save_steps < 0:
             raise ValueError("save_steps must be >= 0")
+        if eval_interval < 0:
+            raise ValueError("eval_interval must be >= 0")
+        if eval_max_batches < 1:
+            raise ValueError("eval_max_batches must be >= 1")
 
         self.accelerator = accelerator
         # Accelerate + DeepSpeed requires the dataloader to be passed in the
@@ -84,9 +92,10 @@ class EEGTrainer:
             self._prepared = True
         self.masker = masker.to(accelerator.device)
         self.schedule = schedule
+        self.seed = int(seed)
         # Per-rank seed: identical masks on every rank waste mask diversity.
         self.generator = torch.Generator(device=accelerator.device).manual_seed(
-            seed + accelerator.process_index
+            self.seed + accelerator.process_index
         )
 
         self.output_dir = output_dir
@@ -94,6 +103,8 @@ class EEGTrainer:
         self.grad_clip = float(grad_clip)
         self.log_interval = int(log_interval)
         self.save_steps = int(save_steps)
+        self.eval_interval = int(eval_interval)
+        self.eval_max_batches = int(eval_max_batches)
         self.resume = bool(resume)
         self.subject_alpha = float(subject_alpha)
         self.subject_warmup_steps = int(subject_warmup_steps)
@@ -109,12 +120,18 @@ class EEGTrainer:
 
         self.global_step = 0
         self.micro_step = 0
+        self.epoch = 0
+        self.epoch_step = 0
         self.last_mask: Optional[torch.Tensor] = None
         self.last_reconstruct_mask: Optional[torch.Tensor] = None
         self.last_loss: Optional[torch.Tensor] = None
         self.last_ratios = (0.0, 0.0)
         self.last_momentum = 0.0
         self.last_diagnostics: Dict[str, float] = {}
+        self.last_eval_metrics: Dict[str, float] = {}
+        self._interval_samples = 0
+        self._interval_tokens = 0
+        self._interval_start = time.perf_counter()
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _prepare_batch(self, batch: Any) -> EEGBatch:
@@ -273,6 +290,8 @@ class EEGTrainer:
         self.last_diagnostics = {
             name: payload[name] for name in diag_names
         }
+        now = time.perf_counter()
+        dt = max(now - self._interval_start, 1e-6)
         payload.update(
             {
                 "lr": float(self.optimizer.param_groups[0]["lr"]),
@@ -285,9 +304,99 @@ class EEGTrainer:
                     getattr(self.masker, "last_fully_masked_time_ratio", 0.0)
                 ),
                 "ema_momentum": self.last_momentum,
+                "epoch": float(self.epoch),
+                "samples_per_sec": float(self._interval_samples) / dt,
+                "tokens_per_sec": float(self._interval_tokens) / dt,
             }
         )
+        self._interval_samples = 0
+        self._interval_tokens = 0
+        self._interval_start = now
         self.accelerator.log(payload, step=self.global_step)
+
+    def evaluate(
+        self, val_dataloader, max_batches: Optional[int] = None
+    ) -> Dict[str, float]:
+        """Run deterministic validation with an isolated eval RNG."""
+        limit = self.eval_max_batches if max_batches is None else int(max_batches)
+        if limit < 1:
+            raise ValueError("max_batches must be >= 1")
+        eval_names = (
+            "loss",
+            "jepa_loss",
+            "vicreg_loss",
+            "repr_std_mean",
+            "repr_std_min",
+            "repr_eff_rank",
+            "online_target_cos",
+        )
+        eval_gen = torch.Generator(device=self.accelerator.device).manual_seed(
+            self.seed + 9999 + self.accelerator.process_index
+        )
+        mask_ratio, channel_ratio = self.schedule.at(
+            self.global_step, self.max_steps
+        )
+        was_training = self.objective.training
+        self.objective.eval()
+
+        totals = torch.zeros(len(eval_names), device=self.accelerator.device)
+        batches_run = 0
+        with torch.no_grad():
+            for batch in val_dataloader:
+                if batches_run >= limit:
+                    break
+                batch = self._prepare_batch(batch)
+                batch.mask = self.masker(
+                    batch.valid,
+                    mask_ratio,
+                    channel_ratio,
+                    generator=eval_gen,
+                    coords=batch.coords,
+                )
+                reconstruction = getattr(
+                    self.masker, "last_reconstruct_mask", None
+                )
+                batch.reconstruct_mask = (
+                    reconstruction
+                    if reconstruction is not None
+                    else batch.mask
+                )
+                if self.autocast_dtype is None:
+                    out = self.objective(
+                        batch,
+                        step=self.global_step,
+                        total_steps=self.max_steps,
+                        subject_alpha=self._subject_alpha_at_step(),
+                    )
+                else:
+                    with torch.autocast(
+                        device_type=self.accelerator.device.type,
+                        dtype=self.autocast_dtype,
+                    ):
+                        out = self.objective(
+                            batch,
+                            step=self.global_step,
+                            total_steps=self.max_steps,
+                            subject_alpha=self._subject_alpha_at_step(),
+                        )
+                for i, name in enumerate(eval_names):
+                    if name in out:
+                        totals[i] += float(out[name].detach())
+                batches_run += 1
+
+        if was_training:
+            self.objective.train()
+        if batches_run == 0:
+            return {}
+        means = self.accelerator.reduce(
+            totals / float(batches_run), reduction="mean"
+        )
+        metrics = {
+            f"val/{name}": float(val) for name, val in zip(eval_names, means)
+        }
+        self.last_eval_metrics = metrics
+        self.accelerator.log(metrics, step=self.global_step)
+        return metrics
 
     def _rng_path(self) -> str:
         return os.path.join(
@@ -302,6 +411,8 @@ class EEGTrainer:
             state = {
                 "step": self.global_step,
                 "micro_step": self.micro_step,
+                "epoch": self.epoch,
+                "epoch_step": self.epoch_step,
                 "mask_ratio": self.last_ratios[0],
                 "channel_ratio": self.last_ratios[1],
                 "ema_momentum": self.last_momentum,
@@ -317,6 +428,18 @@ class EEGTrainer:
         if not os.path.exists(path) or not os.path.isdir(checkpoint_dir):
             return None
         self.accelerator.load_state()
+        if getattr(
+            self.accelerator.project_configuration,
+            "automatic_checkpoint_naming",
+            False,
+        ):
+            existing = []
+            for entry in os.listdir(checkpoint_dir):
+                match = re.fullmatch(r"checkpoint_(\d+)", entry)
+                if match:
+                    existing.append(int(match.group(1)))
+            if existing:
+                self.accelerator.project_configuration.iteration = max(existing) + 1
         rng_path = self._rng_path()
         if os.path.exists(rng_path):
             rng_state = torch.load(
@@ -327,46 +450,89 @@ class EEGTrainer:
             state = json.load(handle)
         self.global_step = int(state.get("step", 0))
         self.micro_step = int(state.get("micro_step", 0))
+        self.epoch = int(state.get("epoch", 0))
+        self.epoch_step = int(state.get("epoch_step", 0))
         return state
 
-    def fit(self, dataloader) -> int:
+    def fit(self, dataloader, val_dataloader=None) -> int:
         """Run until ``max_steps`` optimizer steps have completed."""
+        bucket_sampler = getattr(dataloader, "batch_sampler", None)
+        is_bucket_sampler = bool(
+            getattr(bucket_sampler, "is_distributed_bucket_sampler", False)
+        )
+
         if not self._prepared:
-            (
-                self.objective,
-                self.optimizer,
-                dataloader,
-                self.scheduler,
-            ) = self.accelerator.prepare(
-                self.objective, self.optimizer, dataloader, self.scheduler
-            )
+            if is_bucket_sampler:
+                # DistributedChannelBucketSampler already shards disjointly
+                # across ranks and synchronizes buckets; never double-shard.
+                ds_plugin = getattr(
+                    self.accelerator.state, "deepspeed_plugin", None
+                )
+                if (
+                    ds_plugin is not None
+                    and isinstance(getattr(ds_plugin, "deepspeed_config", None), dict)
+                    and ds_plugin.deepspeed_config.get(
+                        "train_micro_batch_size_per_gpu"
+                    )
+                    == "auto"
+                ):
+                    ds_plugin.deepspeed_config[
+                        "train_micro_batch_size_per_gpu"
+                    ] = int(getattr(bucket_sampler, "batch_size", 1))
+                (
+                    self.objective,
+                    self.optimizer,
+                    self.scheduler,
+                ) = self.accelerator.prepare(
+                    self.objective, self.optimizer, self.scheduler
+                )
+            else:
+                (
+                    self.objective,
+                    self.optimizer,
+                    dataloader,
+                    self.scheduler,
+                ) = self.accelerator.prepare(
+                    self.objective, self.optimizer, dataloader, self.scheduler
+                )
             if getattr(self.scheduler, "step_with_optimizer", False):
                 self.scheduler.step_with_optimizer = False
             self._prepared = True
-        else:
+        elif not is_bucket_sampler:
             dataloader = self.accelerator.prepare(dataloader)
+
         resumed_loader = None
+        resumed_bucket = False
         if self.resume:
             state = self._load_state()
-            if state is not None and state.get("micro_step"):
-                try:
-                    length = len(dataloader)
-                except TypeError:
-                    length = None
-                if length:
-                    skip = int(state["micro_step"]) % length
-                    if skip > 0:
-                        resumed_loader = self.accelerator.skip_first_batches(
-                            dataloader, skip
-                        )
+            if state is not None:
+                if is_bucket_sampler:
+                    bucket_sampler.set_epoch(self.epoch)
+                    bucket_sampler.set_step_offset(self.epoch_step)
+                    resumed_bucket = True
+                elif state.get("micro_step"):
+                    try:
+                        length = len(dataloader)
+                    except TypeError:
+                        length = None
+                    if length:
+                        skip = int(state["micro_step"]) % length
+                        if skip > 0:
+                            resumed_loader = self.accelerator.skip_first_batches(
+                                dataloader, skip
+                            )
 
         self.objective.train()
+        self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
 
         first_pass = True
         while self.global_step < self.max_steps:
             progressed = False
             step_before_pass = self.global_step
+            if is_bucket_sampler and not (first_pass and resumed_bucket):
+                bucket_sampler.set_epoch(self.epoch)
+                bucket_sampler.set_step_offset(0)
             active_loader = (
                 resumed_loader
                 if (first_pass and resumed_loader is not None)
@@ -378,6 +544,8 @@ class EEGTrainer:
                     break
                 progressed = True
                 batch = self._prepare_batch(batch)
+                self._interval_samples += int(batch.patches.shape[0])
+                self._interval_tokens += int(batch.valid.sum().item())
                 mask_ratio, channel_ratio = self.schedule.at(
                     self.global_step, self.max_steps
                 )
@@ -449,9 +617,16 @@ class EEGTrainer:
                         self.optimizer.zero_grad(set_to_none=True)
 
                 self.micro_step += 1
+                self.epoch_step += 1
                 if synced and not step_skipped:
                     if self.global_step % self.log_interval == 0:
                         self._log(out)
+                    if (
+                        val_dataloader is not None
+                        and self.eval_interval > 0
+                        and self.global_step % self.eval_interval == 0
+                    ):
+                        self.evaluate(val_dataloader)
                     if self.save_steps and self.global_step % self.save_steps == 0:
                         self._save_state()
                 if self.global_step >= self.max_steps:
@@ -462,6 +637,9 @@ class EEGTrainer:
                 # The loader ended mid-accumulation and no optimizer step was
                 # taken; stop instead of looping over the same remainder.
                 break
+            if self.global_step < self.max_steps:
+                self.epoch += 1
+                self.epoch_step = 0
 
         if (
             self.save_steps
@@ -608,6 +786,8 @@ def build_trainer(cfg: Any, accelerator: Optional[Accelerator] = None) -> EEGTra
             "grad_clip",
             "log_interval",
             "save_steps",
+            "eval_interval",
+            "eval_max_batches",
             "resume",
             "seed",
             "subject_alpha",

@@ -77,6 +77,33 @@ trainer:
   grad_clip: 1.0
   mixed_precision: bf16
   log_interval: 100
+  eval_interval: 1000
+  eval_max_batches: 50
   save_steps: 2000
   seed: 42
   output_dir: logs/eeg_anchor
+
+data:
+  corpus_dir: data/eeg_corpus_v1
+  patch_samples: 32
+  patch_stride: 32
+  normalization: robust
+  clamp: 10.0
+  asinh: false
+  bucket_batch_sizes:
+    0: 16
+    1: 12
+    2: 8
+    3: 4
+  val_batch_size: 8
+  max_windows_per_subject: 1440
+  dataset_alpha: 0.6
+  drop_last: true
+  num_workers: 4
+  prefetch_factor: 2
+  verify_manifest: true
+  augment:
+    coord_jitter_std: 0.002
+    channel_dropout: 0.1
+    scale_jitter: 0.1
+    sign_flip_prob: 0.0
