@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Auto-fetch PhysioNet EEGMMIDB via MNE, build 15 s shards, run Tiny JEPA
 ablations (A0 Random Init, A1 VICReg, A2 TC-SIGReg, A3 + Denoising-JEPA,
-optional A4 + DiCT), and evaluate on strictly held-out subjects with a frozen
-linear probe.
+optional A4 + DiCT, A5/A6 + Hybrid Stem), and evaluate on strictly held-out
+subjects with both uniform mean-pool and hemisphere-lateralized spatial-aware
+frozen linear probes.
 
 Example (fast 30-subject run, ~450 MB download, 2000 steps per arm):
     .venv/bin/python scripts/run_eegmmidb_ablation.py \
@@ -10,11 +11,13 @@ Example (fast 30-subject run, ~450 MB download, 2000 steps per arm):
         --num-subjects 30 \
         --max-steps 2000
 
-Full 109-subject run:
+Full 105-clean-subject v2 run (stem & denoising ablation):
     .venv/bin/python scripts/run_eegmmidb_ablation.py \
         --config conf/eeg_tiny_ablation.yaml \
-        --num-subjects 109 \
-        --max-steps 5000
+        --num-subjects 105 \
+        --max-steps 5000 \
+        --arms A0_random_init A2_tc_sigreg A3_tc_sigreg_denoising \
+               A5_tc_sigreg_hybrid_stem A6_tc_sigreg_denoising_hybrid_stem
 """
 
 from __future__ import annotations
@@ -111,6 +114,36 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
             "online_offset_sd": 0.10,
             "use_dict": True,
             "dict_weight": 0.05,
+        },
+    },
+    "A5_tc_sigreg_hybrid_stem": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A6_tc_sigreg_denoising_hybrid_stem": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.15,
+            "online_offset_sd": 0.10,
+            "use_dict": False,
+            "dict_weight": 0.0,
         },
     },
 }
@@ -374,10 +407,15 @@ def extract_frozen_features(
     valid: torch.Tensor,
     device: torch.device,
     batch_size: int = 32,
-) -> np.ndarray:
-    """Mean-pool final-layer trunk representations across valid (T, C) tokens."""
+    midline_threshold_m: float = 0.015,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract uniform mean-pool (N, H) and hemisphere-lateralized (N, 4*H)
+    representations ``[left, right, left - right, midline]`` from final-layer
+    trunk tokens using canonical 3D electrode x-coordinates (metres).
+    """
     trunk = trunk.to(device).eval()
-    feats: List[np.ndarray] = []
+    mean_feats: List[np.ndarray] = []
+    spatial_feats: List[np.ndarray] = []
     n = patches.shape[0]
     for start in range(0, n, batch_size):
         p = patches[start : start + batch_size].to(device)
@@ -385,10 +423,25 @@ def extract_frozen_features(
         v = valid[start : start + batch_size].to(device)
         states = trunk(p, coords=c, mask=None, valid=v)
         last = states[-1].float()  # (B, T*C, H)
-        vf = v.reshape(last.shape[0], -1, 1).float()
-        pooled = (last * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
-        feats.append(pooled.cpu().numpy())
-    return np.concatenate(feats, axis=0)
+        bsz = last.shape[0]
+        v_flat = v.reshape(bsz, -1)
+        vf = v_flat.unsqueeze(-1).float()
+        pooled_mean = (last * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
+        mean_feats.append(pooled_mean.cpu().numpy())
+
+        x = c[..., 0].reshape(bsz, -1)  # RAS x in metres: <0 left, >0 right
+        left_m = (v_flat & (x < -midline_threshold_m)).unsqueeze(-1).float()
+        right_m = (v_flat & (x > midline_threshold_m)).unsqueeze(-1).float()
+        mid_m = (v_flat & (x.abs() <= midline_threshold_m)).unsqueeze(-1).float()
+
+        left_pool = (last * left_m).sum(dim=1) / left_m.sum(dim=1).clamp_min(1.0)
+        right_pool = (last * right_m).sum(dim=1) / right_m.sum(dim=1).clamp_min(1.0)
+        mid_pool = (last * mid_m).sum(dim=1) / mid_m.sum(dim=1).clamp_min(1.0)
+        lat_feat = torch.cat(
+            [left_pool, right_pool, left_pool - right_pool, mid_pool], dim=-1
+        )
+        spatial_feats.append(lat_feat.cpu().numpy())
+    return np.concatenate(mean_feats, axis=0), np.concatenate(spatial_feats, axis=0)
 
 
 def _fit_predict_linear_probe(
@@ -396,6 +449,7 @@ def _fit_predict_linear_probe(
     y_train: np.ndarray,
     X_test: np.ndarray,
     seed: int = 0,
+    reg_c: float = 1.0,
 ) -> np.ndarray:
     """Standardized L2 logistic regression (sklearn if installed, else PyTorch)."""
     mean = X_train.mean(axis=0, keepdims=True)
@@ -407,7 +461,7 @@ def _fit_predict_linear_probe(
     try:
         from sklearn.linear_model import LogisticRegression
 
-        clf = LogisticRegression(C=1.0, max_iter=1000, random_state=seed)
+        clf = LogisticRegression(C=float(reg_c), max_iter=1000, random_state=seed)
         clf.fit(X_tr, y_train)
         return clf.predict(X_te)
     except ImportError:
@@ -420,11 +474,12 @@ def _fit_predict_linear_probe(
     num_classes = int(y_train.max()) + 1
     head = nn.Linear(X_tr.shape[1], num_classes)
     opt = torch.optim.LBFGS(head.parameters(), lr=1.0, max_iter=100)
+    l2_weight = 0.5e-3 / max(float(reg_c), 1e-6)
 
     def closure():
         opt.zero_grad()
         logits = head(x_tr_t)
-        loss = F.cross_entropy(logits, y_tr_t) + 0.5e-3 * head.weight.pow(2).sum()
+        loss = F.cross_entropy(logits, y_tr_t) + l2_weight * head.weight.pow(2).sum()
         loss.backward()
         return loss
 
@@ -439,6 +494,7 @@ def evaluate_subject_grouped_probe(
     subjects: np.ndarray,
     n_folds: int = 5,
     seed: int = 42,
+    reg_c: float = 1.0,
 ) -> Dict[str, float]:
     """Strict subject-grouped K-fold CV on held-out probe subjects."""
     unique_subjs = sorted(set(subjects.tolist()))
@@ -457,7 +513,11 @@ def evaluate_subject_grouped_probe(
         test_mask = np.isin(subjects, list(test_subjs))
         train_mask = ~test_mask
         y_pred = _fit_predict_linear_probe(
-            features[train_mask], labels[train_mask], features[test_mask], seed=seed + fold_idx
+            features[train_mask],
+            labels[train_mask],
+            features[test_mask],
+            seed=seed + fold_idx,
+            reg_c=reg_c,
         )
         y_true = labels[test_mask]
         nba = normalized_balanced_accuracy(y_true, y_pred, num_classes=2)
@@ -486,17 +546,22 @@ def _resolve_device() -> torch.device:
 
 def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
     lines = [
-        "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos | Probe BA (%) | Norm BA (%) | Delta Norm BA vs A0 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos | Mean BA (%) | Mean Norm BA (%) | Spatial BA (%) | Spatial Norm BA (%) | Delta Spatial vs A0 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    a0_nba = next(
-        (r["probe"]["normalized_ba_mean"] for r in rows if r["arm"] == "A0_random_init"),
+    a0_spatial_nba = next(
+        (
+            r["spatial_probe"]["normalized_ba_mean"]
+            for r in rows
+            if r["arm"] == "A0_random_init"
+        ),
         0.0,
     )
     for row in rows:
         p = row["probe"]
+        sp = row["spatial_probe"]
         t = row.get("train_metrics", {})
-        delta = (p["normalized_ba_mean"] - a0_nba) * 100.0
+        delta = (sp["normalized_ba_mean"] - a0_spatial_nba) * 100.0
         eff_rank = f"{t['repr_eff_rank']:.1f}" if "repr_eff_rank" in t else "-"
         std_min = f"{t['repr_std_min']:.3f}" if "repr_std_min" in t else "-"
         cos = f"{t['online_target_cos']:.3f}" if "online_target_cos" in t else "-"
@@ -508,6 +573,8 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
             f"| {cos} "
             f"| {p['balanced_accuracy_mean'] * 100.0:.2f} ± {p['balanced_accuracy_std'] * 100.0:.2f} "
             f"| {p['normalized_ba_mean'] * 100.0:.2f} ± {p['normalized_ba_std'] * 100.0:.2f} "
+            f"| {sp['balanced_accuracy_mean'] * 100.0:.2f} ± {sp['balanced_accuracy_std'] * 100.0:.2f} "
+            f"| {sp['normalized_ba_mean'] * 100.0:.2f} ± {sp['normalized_ba_std'] * 100.0:.2f} "
             f"| {delta:+.2f} |"
         )
     return "\n".join(lines)
@@ -620,6 +687,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for arm_name in args.arms:
         arm_spec = ABLATION_ARMS[arm_name]
         arm_cfg = copy.deepcopy(base_cfg)
+        if arm_spec.get("model"):
+            arm_cfg["model"].update(arm_spec["model"])
         arm_cfg["objective"].update(arm_spec["objective"])
         arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / arm_name)
 
@@ -636,7 +705,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             trunk = make_random_init_reference(base_model, seed=args.seed)
         else:
             print(
-                f"[train] {arm_name}: device={device}, max_steps={arm_cfg['trainer']['max_steps']}",
+                f"[train] {arm_name}: device={device}, max_steps={arm_cfg['trainer']['max_steps']}, "
+                f"stem={arm_cfg['model'].get('stem_type', 'linear')}",
                 flush=True,
             )
             trainer = run_pretraining(arm_cfg)
@@ -654,11 +724,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 torch.cuda.empty_cache()
 
         budget = count_parameter_budget(trunk)
-        feats = extract_frozen_features(
+        mean_feats, spatial_feats = extract_frozen_features(
             trunk, p_patches, p_coords, p_valid, device=device, batch_size=32
         )
         probe_res = evaluate_subject_grouped_probe(
-            feats, p_labels, p_subjects, n_folds=5, seed=args.seed
+            mean_feats, p_labels, p_subjects, n_folds=5, seed=args.seed, reg_c=1.0
+        )
+        spatial_probe_res = evaluate_subject_grouped_probe(
+            spatial_feats, p_labels, p_subjects, n_folds=5, seed=args.seed, reg_c=0.1
         )
         results.append(
             {
@@ -666,12 +739,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "budget": budget,
                 "train_metrics": train_metrics,
                 "probe": probe_res,
+                "spatial_probe": spatial_probe_res,
             }
         )
         print(
             f"[{arm_name}] encoder_params={budget['encoder_params']:,} | "
-            f"probe BA={probe_res['balanced_accuracy_mean'] * 100:.2f}% | "
-            f"norm BA={probe_res['normalized_ba_mean'] * 100:.2f}%"
+            f"mean BA={probe_res['balanced_accuracy_mean'] * 100:.2f}% "
+            f"(norm {probe_res['normalized_ba_mean'] * 100:.2f}%) | "
+            f"spatial BA={spatial_probe_res['balanced_accuracy_mean'] * 100:.2f}% "
+            f"(norm {spatial_probe_res['normalized_ba_mean'] * 100:.2f}%)"
         )
 
     md_table = _format_markdown_table(results)
