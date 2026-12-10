@@ -1,0 +1,16 @@
+{
+  "id": "robinlu2001/neobert-eeg-jepa-ablation",
+  "title": "NeoBERT EEG JEPA Ablation",
+  "code_file": "neobert_eeg_jepa_ablation.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "category_ids": [],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "docker_image_pinning_type": "original"
+}
