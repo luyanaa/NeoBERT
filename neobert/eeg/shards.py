@@ -49,6 +49,9 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from .data import EEGAugment, EEGCollator, canonicalize_coords, coords_from_names
 from .preprocess import (
     DEFAULT_HELD_OUT_DATASETS,
+    DEVICE_TO_ID,
+    DEVICES,
+    ID_TO_DEVICE,
     ID_TO_REFERENCE,
     REFERENCE_TO_ID,
     PreprocessConfig,
@@ -243,6 +246,7 @@ class ShardWriter:
         coords: Optional[Union[np.ndarray, torch.Tensor]] = None,
         canonical_subject_id: Optional[str] = None,
         qc_result: Optional[WindowQCResult] = None,
+        device: str = "eeg",
     ) -> int:
         """Preprocess (if needed) and append all QC-passing windows of one record.
 
@@ -255,6 +259,11 @@ class ShardWriter:
         if reference_type not in REFERENCE_TO_ID:
             raise ValueError(
                 f"reference_type must be one of {tuple(REFERENCE_TO_ID)}, got {reference_type!r}"
+            )
+        device_clean = str(device).strip().lower()
+        if device_clean not in DEVICE_TO_ID:
+            raise ValueError(
+                f"device must be one of {DEVICES}, got {device!r}"
             )
 
         ds_clean = str(dataset_id).strip()
@@ -357,6 +366,7 @@ class ShardWriter:
                 "channel_iqr_json": json.dumps(qc_result.channel_iqr.tolist()),
                 "channel_log_rms_json": json.dumps(qc_result.channel_log_rms.tolist()),
                 "scale_uv_per_lsb": scale_uv_per_lsb,
+                "device": DEVICE_TO_ID[device_clean],
                 "split": split_id,
             }
         )
@@ -607,6 +617,8 @@ class ShardedEEGDataset(Dataset):
                 )[:, None],
                 "scale_uv_per_lsb": float(rec["scale_uv_per_lsb"]),
                 "reference_type": ID_TO_REFERENCE[int(rec["reference_type"])],
+                # Corpora written before device tracking default to scalp EEG.
+                "device": ID_TO_DEVICE.get(int(rec.get("device", 0)), "eeg"),
             }
 
         # Precompute centered patch timestamps for this window geometry.
@@ -696,6 +708,45 @@ class ShardedEEGDataset(Dataset):
         return sample
 
 
+def _temperature_targets(
+    counts: np.ndarray, alpha: float, total: int, floor_one: bool
+) -> np.ndarray:
+    """Split ``total`` draws across ``counts`` with weights ``count_i ** alpha``.
+
+    ``floor_one`` guarantees every group keeps at least one window, which is
+    what the dataset level wants (a handful of groups, each a real corpus).  The
+    subject level must not use it: with tens of thousands of subjects the floor
+    would inflate the pool far beyond ``total``.
+    """
+    weights = np.power(counts, float(alpha))
+    probs = weights / weights.sum()
+    targets = np.rint(probs * total).astype(np.int64)
+    if floor_one:
+        targets = np.maximum(1, targets)
+    return targets
+
+
+def _draw_from_chunks(
+    rng: np.random.Generator, chunks: Sequence[np.ndarray], targets: np.ndarray
+) -> np.ndarray:
+    """Draw ``targets[i]`` indices from ``chunks[i]``, repeating when short."""
+    parts: List[np.ndarray] = []
+    for chunk, target in zip(chunks, targets):
+        target = int(target)
+        if target <= 0:
+            continue
+        if target <= chunk.shape[0]:
+            parts.append(rng.choice(chunk, size=target, replace=False))
+            continue
+        full_reps, rem = divmod(target, chunk.shape[0])
+        parts.extend([chunk] * full_reps)
+        if rem > 0:
+            parts.append(rng.choice(chunk, size=rem, replace=False))
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(parts, axis=0)
+
+
 class DistributedChannelBucketSampler(Sampler[List[int]]):
     """Synchronized channel-bucket BatchSampler for single-node 1-8 GPU DeepSpeed.
 
@@ -705,6 +756,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
 
     - Per-subject window cap per epoch (``max_windows_per_subject``).
     - Temperature-scaled dataset balancing (``p_d ∝ N_d^dataset_alpha``).
+    - Temperature-scaled **subject** balancing inside each dataset
+      (``p_s ∝ N_s^subject_alpha``).  This is the level that matters: a single
+      corpus such as TUEG contributes tens of thousands of subjects, so
+      dataset-level weighting alone cannot stop one long ICU recording from
+      outnumbering a whole cognitive cohort.  ``subject_alpha = 1.0`` keeps the
+      legacy behaviour (subjects contribute in proportion to their windows).
     - Exact deterministic mid-epoch resume via ``set_epoch`` + ``set_step_offset``.
     """
 
@@ -719,6 +776,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         seed: int = 0,
         max_windows_per_subject: Optional[int] = 1440,
         dataset_alpha: float = 0.6,
+        subject_alpha: float = 1.0,
         drop_last: bool = True,
         allowed_buckets: Optional[Sequence[int]] = None,
     ) -> None:
@@ -728,6 +786,8 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             raise ValueError("max_windows_per_subject must be >= 1 or None")
         if dataset_alpha < 0.0:
             raise ValueError("dataset_alpha must be >= 0")
+        if subject_alpha < 0.0:
+            raise ValueError("subject_alpha must be >= 0")
 
         self.dataset = dataset
         if isinstance(bucket_batch_sizes, int):
@@ -750,6 +810,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             None if max_windows_per_subject is None else int(max_windows_per_subject)
         )
         self.dataset_alpha = float(dataset_alpha)
+        self.subject_alpha = float(subject_alpha)
         self.drop_last = bool(drop_last)
         self.allowed_buckets = (
             None if allowed_buckets is None else frozenset(int(b) for b in allowed_buckets)
@@ -790,9 +851,11 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
 
         rng = np.random.default_rng(self.seed + epoch * 1_000_003)
 
-        # 1. Per-subject cap within each (bucket, dataset).
+        # 1. Per-subject cap, then temperature-scaled subject balancing inside
+        #    each (bucket, dataset).  The pool size of a dataset is preserved, so
+        #    the dataset-level weights below still reflect real corpus volume.
         bucket_ds_indices: Dict[int, Dict[str, np.ndarray]] = defaultdict(dict)
-        tmp_ds: Dict[Tuple[int, str], List[np.ndarray]] = defaultdict(list)
+        capped: Dict[Tuple[int, str], Tuple[List[np.ndarray], List[int]]] = {}
         for (bucket, ds_id, _subj), idxs in self._by_subject.items():
             if (
                 self.max_windows_per_subject is not None
@@ -803,10 +866,23 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 )
             else:
                 chosen = idxs.copy()
-            tmp_ds[(bucket, ds_id)].append(chosen)
+            chunks, counts = capped.setdefault((bucket, ds_id), ([], []))
+            chunks.append(chosen)
+            counts.append(int(chosen.shape[0]))
 
-        for (bucket, ds_id), chunks in sorted(tmp_ds.items()):
-            bucket_ds_indices[bucket][ds_id] = np.concatenate(chunks, axis=0)
+        for (bucket, ds_id), (chunks, counts) in sorted(capped.items()):
+            subject_counts = np.asarray(counts, dtype=np.float64)
+            total = int(subject_counts.sum())
+            if total == 0:
+                continue
+            if len(chunks) == 1 or math.isclose(self.subject_alpha, 1.0):
+                pool_ds = np.concatenate(chunks, axis=0)
+            else:
+                targets = _temperature_targets(
+                    subject_counts, self.subject_alpha, total, floor_one=False
+                )
+                pool_ds = _draw_from_chunks(rng, chunks, targets)
+            bucket_ds_indices[bucket][ds_id] = pool_ds
 
         # 2. Temperature-scaled dataset resampling within each bucket.
         global_batches: List[Tuple[int, np.ndarray]] = []
@@ -823,24 +899,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             if len(ds_names) == 1 or math.isclose(self.dataset_alpha, 1.0):
                 pool = np.concatenate([ds_map[d] for d in ds_names], axis=0)
             else:
-                weights = np.power(raw_counts, self.dataset_alpha)
-                probs = weights / weights.sum()
-                targets = np.maximum(1, np.rint(probs * total_bucket).astype(np.int64))
-                sampled_chunks = []
-                for ds_name, target_n in zip(ds_names, targets):
-                    arr = ds_map[ds_name]
-                    if target_n <= arr.shape[0]:
-                        sampled_chunks.append(
-                            rng.choice(arr, size=int(target_n), replace=False)
-                        )
-                    else:
-                        full_reps = int(target_n) // arr.shape[0]
-                        rem = int(target_n) % arr.shape[0]
-                        parts = [arr] * full_reps
-                        if rem > 0:
-                            parts.append(rng.choice(arr, size=rem, replace=False))
-                        sampled_chunks.append(np.concatenate(parts, axis=0))
-                pool = np.concatenate(sampled_chunks, axis=0)
+                targets = _temperature_targets(
+                    raw_counts, self.dataset_alpha, total_bucket, floor_one=True
+                )
+                pool = _draw_from_chunks(
+                    rng, [ds_map[d] for d in ds_names], targets
+                )
 
             rng.shuffle(pool)
             bs = self.bucket_batch_sizes[bucket]
@@ -890,6 +954,7 @@ def build_sharded_dataloader(
     seed: int = 0,
     max_windows_per_subject: Optional[int] = 1440,
     dataset_alpha: float = 0.6,
+    subject_alpha: float = 1.0,
     drop_last: bool = True,
     allowed_buckets: Optional[Sequence[int]] = None,
     num_workers: int = 0,
@@ -913,6 +978,7 @@ def build_sharded_dataloader(
         seed=seed,
         max_windows_per_subject=max_windows_per_subject,
         dataset_alpha=dataset_alpha,
+        subject_alpha=subject_alpha,
         drop_last=drop_last,
         allowed_buckets=allowed_buckets,
     )

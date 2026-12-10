@@ -378,3 +378,25 @@ def test_split_by_subject_prevents_subject_leakage():
 
     with pytest.raises(ValueError, match="subject_id"):
         split_by_subject([make_record(subject_id=-1)])
+
+
+def test_collator_keeps_partial_stimulus_targets():
+    with_target = window_record(
+        make_record(channels=4, seconds=2.0, sfreq=64.0), 0, 64, 64, 8, 4
+    )
+    with_target["stimulus"] = torch.arange(6, dtype=torch.float32)
+    without_target = window_record(
+        make_record(channels=4, seconds=2.0, sfreq=64.0), 1, 64, 64, 8, 4
+    )
+
+    batch = EEGCollator()([with_target, without_target])
+
+    assert batch["stimulus"].shape == (2, 6)
+    assert batch["stimulus_valid"].tolist() == [True, False]
+    assert batch["stimulus"][0].tolist() == pytest.approx([0, 1, 2, 3, 4, 5])
+    # Missing rows stay zero so the objective can skip them by mask.
+    assert batch["stimulus"][1].abs().sum() == 0
+
+    # A batch with no stimulus at all must not invent keys.
+    plain = EEGCollator()([without_target, without_target])
+    assert "stimulus" not in plain

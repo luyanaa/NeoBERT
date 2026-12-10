@@ -11,9 +11,23 @@ from .block import (
     TemporalAttention,
     TransformerBlock,
 )
+from .benchmark import (
+    NEURALBENCH_DEVICES,
+    PROTOCOLS,
+    brain_age_metrics,
+    count_parameter_budget,
+    event_sens_at_fa_auc,
+    expand_heldout,
+    heldout_registry,
+    lodo_splits,
+    make_random_init_reference,
+    neuralbench_command,
+    normalized_balanced_accuracy,
+)
 from .ema import EMATarget
 from .heads import (
     CFMHead,
+    DiCTTransform,
     FFTMagnitudeHead,
     FourierFeatures,
     LatentPredictor,
@@ -22,10 +36,14 @@ from .heads import (
     Pooler,
     ProjectionHead,
     QuantileDecoder,
+    StimulusHead,
     SubjectAdversary,
     SummaryPredictor,
+    dict_loss,
     grad_reverse,
     make_patch_window,
+    sigreg_loss,
+    stimulus_loss,
     vicreg_loss,
 )
 from .data import EEGAugment, split_by_subject
@@ -74,6 +92,15 @@ from .shards import (
     ShardWriter,
     build_sharded_dataloader,
     verify_shard_corpus,
+)
+from .sources import (
+    SourceRecord,
+    iter_braindecode_records,
+    iter_fieldtrip_records,
+    iter_mne_records,
+    iter_moabb_records,
+    iter_torcheeg_records,
+    load_factory,
 )
 from .stem import PatchStem, SPDWhitening
 from .trainer import EEGTrainer, build_trainer, trainer
@@ -161,4 +188,20 @@ __all__ = [
     "fit_attentive_probe",
     "evaluate_attentive_probe",
     "loso_attentive_probe",
+    "StimulusHead",
+    "stimulus_loss",
+    "sigreg_loss",
+    "DiCTTransform",
+    "dict_loss",
+    "PROTOCOLS",
+    "NEURALBENCH_DEVICES",
+    "heldout_registry",
+    "expand_heldout",
+    "neuralbench_command",
+    "count_parameter_budget",
+    "make_random_init_reference",
+    "lodo_splits",
+    "event_sens_at_fa_auc",
+    "normalized_balanced_accuracy",
+    "brain_age_metrics",
 ]

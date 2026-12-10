@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -15,7 +17,7 @@ from neobert.eeg.pipeline import (
     run_pretraining,
 )
 from neobert.eeg.preprocess import PreprocessConfig
-from neobert.eeg.shards import ShardWriter
+from neobert.eeg.shards import DistributedChannelBucketSampler, ShardWriter
 from neobert.eeg.trainer import build_trainer
 
 ALL_NAMES = list(CHANNEL_3D_POSITIONS.keys())
@@ -248,3 +250,88 @@ def test_data_config_allowed_buckets_filter(tmp_path):
     for batch in train_loader:
         # Bucket 0 only -> 19 channels, never 32.
         assert batch["patches"].shape[2] == 19
+
+
+def _fake_bucket_dataset(spec):
+    """Build a sampler-only dataset stub: ``{dataset: {subject: n_windows}}``."""
+    rows, index_subject = [], {}
+    for dataset_id, subjects in spec.items():
+        for subject_id, n_windows in subjects.items():
+            for _ in range(n_windows):
+                rows.append(
+                    {
+                        "channel_bucket": 0,
+                        "dataset_id": dataset_id,
+                        "canonical_subject_id": subject_id,
+                    }
+                )
+                index_subject[len(rows) - 1] = subject_id
+    return SimpleNamespace(rows=rows), index_subject
+
+
+def _subject_share(dataset, index_subject, subject, subject_alpha):
+    sampler = DistributedChannelBucketSampler(
+        dataset=dataset,
+        bucket_batch_sizes=256,
+        world_size=1,
+        rank=0,
+        seed=3,
+        max_windows_per_subject=None,
+        dataset_alpha=1.0,
+        subject_alpha=subject_alpha,
+        drop_last=True,
+    )
+    hits = total = 0
+    for batch in sampler:
+        for index in batch:
+            hits += index_subject[int(index)] == subject
+            total += 1
+    return hits / max(total, 1)
+
+
+def test_subject_alpha_downweights_long_recordings():
+    # One ICU patient with 9x the windows of a research subject.
+    dataset, index_subject = _fake_bucket_dataset(
+        {"icare": {"icu_patient": 9000, "research": 1000}}
+    )
+
+    # Legacy behaviour: proportional to window count.
+    assert _subject_share(dataset, index_subject, "icu_patient", 1.0) == pytest.approx(
+        0.9, abs=0.02
+    )
+    # sqrt weighting: 9000^0.5 vs 1000^0.5 -> 75 / 25.
+    assert _subject_share(dataset, index_subject, "icu_patient", 0.5) == pytest.approx(
+        0.75, abs=0.02
+    )
+
+
+def test_subject_alpha_rejects_negative():
+    with pytest.raises(ValueError):
+        EEGDataConfig(corpus_dir="unused", subject_alpha=-0.1)
+
+
+def test_max_hours_per_subject_resolves_through_window_length(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    _build_test_corpus(corpus_dir)
+
+    def windows(max_hours):
+        cfg = EEGDataConfig(
+            corpus_dir=str(corpus_dir),
+            max_windows_per_subject=3,
+            max_hours_per_subject=max_hours,
+            bucket_batch_sizes={0: 1, 1: 1, 2: 1, 3: 1},
+            drop_last=False,
+            num_workers=0,
+            pin_memory=False,
+        )
+        train_loader, _ = build_pretrain_dataloaders(cfg)
+        return sum(len(batch["patches"]) for batch in train_loader)
+
+    # The fixture corpus uses 5 s windows: p1 holds 6 and s1 holds 4.
+    # Legacy window cap wins when no hour budget is given.
+    assert windows(None) == 6
+    # 1 h == 720 windows, above both subjects, so the legacy cap is overridden
+    # and every train window survives.
+    assert windows(1.0) == 10
+    # 5 s / 3600 h == one window per subject.
+    assert windows(5.0 / 3600.0) == 2

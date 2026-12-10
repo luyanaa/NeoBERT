@@ -742,6 +742,27 @@ class EEGCollator:
             out["dataset_ids"] = torch.tensor(
                 [sample["dataset_id"] for sample in samples], dtype=torch.long
             )
+        # Bucket sampling mixes studies, so a batch routinely holds a few
+        # windows with a time-locked stimulus and many without.  Emit a zero row
+        # plus a validity mask rather than refusing the batch; the objective
+        # only scores the valid rows.
+        if any("stimulus" in sample for sample in samples):
+            present = [sample.get("stimulus") for sample in samples]
+            widths = {tuple(t.shape) for t in present if t is not None}
+            if len(widths) > 1:
+                raise ValueError(
+                    "stimulus feature width must be identical across a batch"
+                )
+            (width,) = widths
+            features = torch.zeros(batch, *width)
+            stimulus_valid = torch.zeros(batch, dtype=torch.bool)
+            for index, tensor in enumerate(present):
+                if tensor is None:
+                    continue
+                features[index] = tensor.reshape(*width).float()
+                stimulus_valid[index] = True
+            out["stimulus"] = features
+            out["stimulus_valid"] = stimulus_valid
         if self.augment is not None:
             out = self.augment(out)
         return out

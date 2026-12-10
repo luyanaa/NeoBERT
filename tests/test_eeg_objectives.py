@@ -448,3 +448,56 @@ def test_frozen_teacher_does_not_update():
 def test_invalid_teacher_mode_rejected():
     with pytest.raises(ValueError, match="teacher_mode"):
         make_objective(teacher_mode="online")
+
+
+def test_stimulus_head_is_off_by_default():
+    objective = make_objective()
+    assert objective.stimulus is None
+    out = objective(make_batch())
+    assert out["stimulus_loss"].item() == 0.0
+    assert out["weights"]["stimulus"] == 0.0
+
+
+def test_stimulus_head_scores_only_valid_rows():
+    objective = make_objective(
+        stimulus_weight=0.5, stimulus_dim=7, stimulus_intermediate_size=8
+    )
+    assert objective.stimulus is not None
+
+    batch = make_batch(batch=3)
+    stimulus = torch.zeros(3, 7)
+    stimulus[0] = torch.arange(7, dtype=torch.float32)
+    batch.stimulus = stimulus
+    # Only the first row carries a real target.
+    batch.stimulus_valid = torch.tensor([True, False, False])
+
+    out = objective(batch)
+    assert torch.isfinite(out["loss"])
+    assert out["weights"]["stimulus"] == pytest.approx(0.5)
+    # Cosine loss of an untrained head against a unit-scale target is in [0, 2].
+    assert 0.0 <= out["stimulus_loss"].item() <= 2.0
+
+    # Dropping every row must not produce NaN, only a zero contribution.
+    batch.stimulus_valid = torch.zeros(3, dtype=torch.bool)
+    out = objective(batch)
+    assert out["stimulus_loss"].item() == 0.0
+    assert torch.isfinite(out["loss"])
+
+
+def test_stimulus_width_mismatch_is_rejected():
+    objective = make_objective(
+        stimulus_weight=0.5, stimulus_dim=7, stimulus_intermediate_size=8
+    )
+    batch = make_batch(batch=2)
+    batch.stimulus = torch.zeros(2, 5)
+    with pytest.raises(ValueError, match="does not match stimulus_dim"):
+        objective(batch)
+
+
+def test_stimulus_head_has_no_targets_when_batch_has_none():
+    objective = make_objective(
+        stimulus_weight=0.5, stimulus_dim=7, stimulus_intermediate_size=8
+    )
+    out = objective(make_batch())
+    assert out["stimulus_loss"].item() == 0.0
+    assert torch.isfinite(out["loss"])

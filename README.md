@@ -39,6 +39,11 @@ accelerate launch --config_file conf/accelerate_deepspeed_zero2.yaml train.py mo
 | `Scheduler`                | CosineDecay                 |
 | `Efficiency`               | Memory Efficient Attention -> FlexAttention |
 
+## EEG model card
+
+The EEG backbone family and its scaling/evaluation policy are documented in
+[`MODEL_CARD.md`](MODEL_CARD.md).
+
 ## License and Citation
 
 Model weights and code repository are licensed under the permissive MIT license. Please refer to the original NeoBERT repo for further information. 

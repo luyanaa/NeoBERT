@@ -37,6 +37,9 @@ __all__ = [
     "CHANNEL_BUCKET_BOUNDS",
     "CHANNEL_BUCKET_PAD_TARGETS",
     "channel_bucket_id",
+    "DEVICES",
+    "DEVICE_TO_ID",
+    "ID_TO_DEVICE",
     "PreprocessConfig",
     "WindowQCResult",
     "sos_highpass",
@@ -60,6 +63,14 @@ REFERENCE_TO_ID: Dict[str, int] = {
 ID_TO_REFERENCE: Dict[int, str] = {
     idx: name for idx, name in enumerate(REFERENCE_TYPES)
 }
+
+# Recording device, stored per recording so a later per-device input adapter can
+# condition on it without re-ingesting the corpus.  Scalp EEG is the default and
+# the only device the current preprocessing geometry supports; the other entries
+# exist so a corpus built from iEEG/ECoG or MEG carries the label from day one.
+DEVICES: Tuple[str, ...] = ("eeg", "meg", "ieeg", "fnirs", "fmri")
+DEVICE_TO_ID: Dict[str, int] = {name: idx for idx, name in enumerate(DEVICES)}
+ID_TO_DEVICE: Dict[int, str] = {idx: name for idx, name in enumerate(DEVICES)}
 
 # Frozen held-out evaluation suite (EEG-Datasets.md Section F.1).
 # Recordings from these datasets must never enter the pretraining split.

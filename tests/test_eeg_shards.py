@@ -335,3 +335,47 @@ def test_distributed_channel_bucket_sampler_sync_cap_and_resume(tmp_path):
     assert first_batch["patches"].dim() == 4
     assert first_batch["patches"].shape[1] == 40
     assert first_batch["patches"].shape[3] == 32
+
+
+def test_recording_device_is_stored_and_defaults_to_eeg(tmp_path):
+    from neobert.eeg.shards import ShardedEEGDataset
+
+    corpus = tmp_path / "corpus"
+    config = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(corpus, config=config) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=15.0),
+            CH19,
+            sfreq=256.0,
+            dataset_id="icare",
+            subject_id="p1",
+            split="train",
+            device="ieeg",
+        )
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=15.0, seed=2),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="p2",
+            split="train",
+        )
+
+    dataset = ShardedEEGDataset(corpus, verify=False)
+    devices = {rec["device"] for rec in dataset._recordings.values()}
+    assert devices == {"ieeg", "eeg"}
+
+
+def test_add_record_rejects_unknown_device(tmp_path):
+    config = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(tmp_path / "corpus", config=config) as writer:
+        with pytest.raises(ValueError, match="device must be one of"):
+            writer.add_record(
+                _make_clean_eeg(19, duration_sec=15.0),
+                CH19,
+                sfreq=256.0,
+                dataset_id="icare",
+                subject_id="p1",
+                split="train",
+                device="eeglab",
+            )

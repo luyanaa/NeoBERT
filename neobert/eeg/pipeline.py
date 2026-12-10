@@ -56,7 +56,14 @@ class EEGDataConfig:
     )
     val_batch_size: int = 8
     max_windows_per_subject: Optional[int] = 1440
+    # Per-subject budget expressed in EEG hours.  Takes precedence over
+    # ``max_windows_per_subject`` because the window count is geometry
+    # dependent: 1440 windows is 2 h at a 5 s window but 6 h at a 15 s window,
+    # so an unqualified window cap silently changes the sampling distribution
+    # whenever the window length moves.
+    max_hours_per_subject: Optional[float] = None
     dataset_alpha: float = 0.6
+    subject_alpha: float = 1.0
     allowed_buckets: Optional[Tuple[int, ...]] = None
     drop_last: bool = True
     num_workers: int = 4
@@ -82,6 +89,10 @@ class EEGDataConfig:
             self.allowed_buckets = tuple(int(b) for b in self.allowed_buckets)
         if self.val_batch_size < 1:
             raise ValueError("val_batch_size must be >= 1")
+        if self.max_hours_per_subject is not None and self.max_hours_per_subject <= 0:
+            raise ValueError("max_hours_per_subject must be positive or None")
+        if self.subject_alpha < 0.0:
+            raise ValueError("subject_alpha must be >= 0")
         if self.num_workers < 0:
             raise ValueError("num_workers must be >= 0")
 
@@ -114,6 +125,22 @@ class EEGDataConfig:
                 sign_flip_prob=self.sign_flip_prob,
             )
         return None
+
+
+def _resolve_subject_cap(
+    cfg: EEGDataConfig, dataset: ShardedEEGDataset
+) -> Optional[int]:
+    """Turn the configured per-subject budget into a window count.
+
+    ``max_hours_per_subject`` is the geometry-independent knob and wins when
+    both are set; ``max_windows_per_subject`` is the legacy escape hatch.
+    """
+    if cfg.max_hours_per_subject is None:
+        return cfg.max_windows_per_subject
+    window_seconds = float(dataset.window_samples) / float(dataset.sfreq)
+    if window_seconds <= 0:
+        raise ValueError("cannot resolve max_hours_per_subject: corpus has no window length")
+    return max(1, int(round(cfg.max_hours_per_subject * 3600.0 / window_seconds)))
 
 
 def build_pretrain_dataloaders(
@@ -157,8 +184,9 @@ def build_pretrain_dataloaders(
         world_size=world_size,
         rank=rank,
         seed=seed,
-        max_windows_per_subject=cfg.max_windows_per_subject,
+        max_windows_per_subject=_resolve_subject_cap(cfg, train_dataset),
         dataset_alpha=cfg.dataset_alpha,
+        subject_alpha=cfg.subject_alpha,
         drop_last=cfg.drop_last,
         allowed_buckets=cfg.allowed_buckets,
     )
