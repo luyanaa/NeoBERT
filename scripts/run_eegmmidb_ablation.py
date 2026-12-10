@@ -154,6 +154,50 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
             "dict_weight": 0.0,
         },
     },
+    # Hard masking: every mask is a full-channel 1.5-2.5 s block, so a masked
+    # token has no visible neighbour at the same time index (kills the local
+    # spatial-interpolation shortcut that volume conduction otherwise permits).
+    "A7_tc_sigreg_hybrid_hard_mask": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    # Latent JEPA + log-magnitude spectral anchor on the reconstruct support.
+    "A8_tc_sigreg_hybrid_fft": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+            "use_fft": True,
+            "fft_weight": 0.1,
+        },
+    },
 }
 
 
@@ -248,6 +292,50 @@ def _extract_coords_from_raw(raw) -> np.ndarray:
         xyz = np.asarray([positions[name] for name in names], dtype=np.float32)
         return canonicalize_coords(torch.from_numpy(xyz)).numpy()[:, :3]
     return coords_from_names(names, strict=False).numpy()[:, :3]
+
+
+def _epoch_tokens(
+    signal_uv: np.ndarray,
+    sfreq: float,
+    coords_xyz: np.ndarray,
+    ch_names: Sequence[str],
+    subject: int,
+    epoch_samples: int,
+    patch_len: int,
+    centres: torch.Tensor,
+    target_sfreq: float = 256.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Preprocess one raw epoch (channels, samples) into (T, C, patch) tokens."""
+    coords_t = torch.as_tensor(coords_xyz).float()
+    rec = EEGRecord(
+        signal=torch.from_numpy(np.ascontiguousarray(signal_uv)).float(),
+        channel_names=list(ch_names),
+        sfreq=sfreq,
+        coords=coords_t,
+        subject_id=subject,
+        dataset_id=0,
+    )
+    rec = preprocess_record(
+        rec,
+        target_sfreq=target_sfreq,
+        bandpass=(0.5, 45.0),
+        notch=(50.0, 60.0),
+        reference="average",
+        normalization="robust",
+        clamp=10.0,
+        asinh=False,
+    )
+    sig = rec.signal
+    if sig.shape[-1] < epoch_samples:
+        sig = F.pad(sig, (0, epoch_samples - sig.shape[-1]))
+    else:
+        sig = sig[:, :epoch_samples]
+    # (C, T_patches, patch_len) -> (T_patches, C, patch_len)
+    patches = sig.unfold(-1, patch_len, patch_len).transpose(0, 1).contiguous()
+    channels = patches.shape[1]
+    coords = rec.coords[None, :, :].expand(centres.numel(), channels, 4).clone()
+    coords[..., 3] = centres[:, None]
+    return patches, coords
 
 
 def build_eegmmidb_corpus(
@@ -390,39 +478,17 @@ def load_probe_dataset(
                 ch_names = list(raw.ch_names)
 
                 for trial_idx in range(data_uv.shape[0]):
-                    rec = EEGRecord(
-                        signal=torch.from_numpy(data_uv[trial_idx]).float(),
-                        channel_names=ch_names,
-                        sfreq=sfreq,
-                        coords=coords_xyz,
-                        subject_id=subj,
-                        dataset_id=0,
-                    )
-                    rec = preprocess_record(
-                        rec,
+                    patches, coords = _epoch_tokens(
+                        data_uv[trial_idx],
+                        sfreq,
+                        coords_xyz,
+                        ch_names,
+                        int(subj),
+                        epoch_samples,
+                        patch_len,
+                        centres,
                         target_sfreq=target_sfreq,
-                        bandpass=(0.5, 45.0),
-                        notch=(50.0, 60.0),
-                        reference="average",
-                        normalization="robust",
-                        clamp=10.0,
-                        asinh=False,
                     )
-                    sig = rec.signal
-                    if sig.shape[-1] < epoch_samples:
-                        sig = F.pad(sig, (0, epoch_samples - sig.shape[-1]))
-                    else:
-                        sig = sig[:, :epoch_samples]
-                    # (C, T_patches, patch_len) -> (T_patches, C, patch_len)
-                    patches = (
-                        sig.unfold(-1, patch_len, patch_len)
-                        .transpose(0, 1)
-                        .contiguous()
-                    )
-                    C = patches.shape[1]
-                    coords = rec.coords[None, :, :].expand(num_patches, C, 4).clone()
-                    coords[..., 3] = centres[:, None]
-
                     all_patches.append(patches)
                     all_coords.append(coords)
                     all_labels.append(int(labels[trial_idx]))
@@ -445,7 +511,168 @@ def load_probe_dataset(
     )
 
 
+def load_rest_probe_dataset(
+    *,
+    probe_subjects: Sequence[int],
+    raw_dir: Path,
+    runs: Sequence[int] = (1, 2),
+    epoch_seconds: float = 4.0,
+    target_sfreq: float = 256.0,
+    patch_len: int = 128,
+    max_epochs_per_run: int = 30,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
+    """Eyes-open (run 1) vs eyes-closed (run 2) epochs: label 0=open, 1=closed.
+
+    Occipital alpha is strongly modulated by eye state, so this readout has a
+    much higher cross-subject SNR than motor imagery.  It separates "the
+    objective learns nothing" from "MI is simply hard".
+    """
+    labels_by_run = {1: 0, 2: 1}
+
+    all_patches: List[torch.Tensor] = []
+    all_coords: List[torch.Tensor] = []
+    all_labels: List[int] = []
+    all_subjects: List[int] = []
+
+    epoch_samples = int(round(epoch_seconds * target_sfreq))
+    num_patches = epoch_samples // patch_len
+    centres = (
+        torch.arange(num_patches, dtype=torch.float32) * patch_len
+        + patch_len / 2.0
+        - epoch_samples / 2.0
+    ) / target_sfreq
+
+    downloaded = _download_subjects_parallel(probe_subjects, runs, raw_dir)
+    for subj in probe_subjects:
+        files = downloaded.get(int(subj))
+        if not files:
+            continue
+        for run_idx, edf_path in zip(runs, files):
+            try:
+                raw = _read_and_standardize_raw(edf_path)
+                sfreq = float(raw.info["sfreq"])
+                if sfreq < 159.0:
+                    continue
+                data_uv = (raw.get_data() * 1e6).astype(np.float32, copy=False)
+                n_epochs = min(max_epochs_per_run, data_uv.shape[-1] // epoch_samples)
+                coords_xyz = _extract_coords_from_raw(raw)
+                ch_names = list(raw.ch_names)
+                for epoch_idx in range(n_epochs):
+                    start = epoch_idx * epoch_samples
+                    patches, coords = _epoch_tokens(
+                        data_uv[:, start : start + epoch_samples],
+                        sfreq,
+                        coords_xyz,
+                        ch_names,
+                        int(subj),
+                        epoch_samples,
+                        patch_len,
+                        centres,
+                        target_sfreq=target_sfreq,
+                    )
+                    all_patches.append(patches)
+                    all_coords.append(coords)
+                    all_labels.append(labels_by_run[int(run_idx)])
+                    all_subjects.append(int(subj))
+            except Exception as exc:
+                print(f"  [warn] rest probe S{subj:03d} R{run_idx:02d} skipped: {exc}")
+
+    if not all_patches:
+        raise RuntimeError("No eyes-open/closed epochs were loaded from EEGMMIDB")
+
+    patches_t = torch.stack(all_patches, dim=0)
+    coords_t = torch.stack(all_coords, dim=0)
+    valid_t = torch.ones(patches_t.shape[:3], dtype=torch.bool)
+    return (
+        patches_t,
+        coords_t,
+        valid_t,
+        np.asarray(all_labels, dtype=np.int64),
+        np.asarray(all_subjects, dtype=np.int64),
+    )
+
+
+READOUT_SPECS: Dict[str, Tuple[int, ...]] = {
+    "last": (-1,),
+    "mid": (),  # resolved to the middle layer at runtime
+    "last2": (-2, -1),  # concatenation of the last two layers
+}
+
+
+def _resolve_readout_layers(num_states: int, spec: Sequence[int]) -> Tuple[int, ...]:
+    if not spec:
+        return (max(0, num_states // 2 - 1),)
+    return tuple(idx if idx >= 0 else num_states + idx for idx in spec)
+
+
 @torch.no_grad()
+def _pool_representation(
+    hidden: torch.Tensor,
+    valid: torch.Tensor,
+    coords: torch.Tensor,
+    midline_threshold_m: float = 0.015,
+) -> Tuple[np.ndarray, np.ndarray]:
+    bsz = hidden.shape[0]
+    v_flat = valid.reshape(bsz, -1)
+    vf = v_flat.unsqueeze(-1).float()
+    pooled_mean = (hidden * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
+
+    x = coords[..., 0].reshape(bsz, -1)  # RAS x in metres: <0 left, >0 right
+    left_m = (v_flat & (x < -midline_threshold_m)).unsqueeze(-1).float()
+    right_m = (v_flat & (x > midline_threshold_m)).unsqueeze(-1).float()
+    mid_m = (v_flat & (x.abs() <= midline_threshold_m)).unsqueeze(-1).float()
+
+    left_pool = (hidden * left_m).sum(dim=1) / left_m.sum(dim=1).clamp_min(1.0)
+    right_pool = (hidden * right_m).sum(dim=1) / right_m.sum(dim=1).clamp_min(1.0)
+    mid_pool = (hidden * mid_m).sum(dim=1) / mid_m.sum(dim=1).clamp_min(1.0)
+    lat_feat = torch.cat(
+        [left_pool, right_pool, left_pool - right_pool, mid_pool], dim=-1
+    )
+    return pooled_mean.cpu().numpy(), lat_feat.cpu().numpy()
+
+
+@torch.no_grad()
+def extract_readout_features(
+    trunk: nn.Module,
+    patches: torch.Tensor,
+    coords: torch.Tensor,
+    valid: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 32,
+    readouts: Optional[Dict[str, Tuple[int, ...]]] = None,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Mean-pooled and hemisphere-lateralized features for several readouts.
+
+    One forward pass yields every layer, so scanning ``last``/``mid``/``last2``
+    costs the same as reading the final layer alone.  A multi-index readout
+    concatenates the layer features per token before pooling.
+    """
+    readouts = READOUT_SPECS if readouts is None else readouts
+    trunk = trunk.to(device).eval()
+    acc = {name: {"mean": [], "spatial": []} for name in readouts}
+    n = patches.shape[0]
+    for start in range(0, n, batch_size):
+        p = patches[start : start + batch_size].to(device)
+        c = coords[start : start + batch_size].to(device)
+        v = valid[start : start + batch_size].to(device)
+        states = trunk(p, coords=c, mask=None, valid=v)
+        for name, spec in readouts.items():
+            idxs = _resolve_readout_layers(len(states), spec)
+            hidden = states[idxs[0]].float()
+            if len(idxs) > 1:
+                hidden = torch.cat([states[i].float() for i in idxs], dim=-1)
+            mean_feat, spatial_feat = _pool_representation(hidden, v, c)
+            acc[name]["mean"].append(mean_feat)
+            acc[name]["spatial"].append(spatial_feat)
+    return {
+        name: {
+            "mean": np.concatenate(acc[name]["mean"], axis=0),
+            "spatial": np.concatenate(acc[name]["spatial"], axis=0),
+        }
+        for name in readouts
+    }
+
+
 def extract_frozen_features(
     trunk: nn.Module,
     patches: torch.Tensor,
@@ -453,41 +680,13 @@ def extract_frozen_features(
     valid: torch.Tensor,
     device: torch.device,
     batch_size: int = 32,
-    midline_threshold_m: float = 0.015,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Extract uniform mean-pool (N, H) and hemisphere-lateralized (N, 4*H)
-    representations ``[left, right, left - right, midline]`` from final-layer
-    trunk tokens using canonical 3D electrode x-coordinates (metres).
-    """
-    trunk = trunk.to(device).eval()
-    mean_feats: List[np.ndarray] = []
-    spatial_feats: List[np.ndarray] = []
-    n = patches.shape[0]
-    for start in range(0, n, batch_size):
-        p = patches[start : start + batch_size].to(device)
-        c = coords[start : start + batch_size].to(device)
-        v = valid[start : start + batch_size].to(device)
-        states = trunk(p, coords=c, mask=None, valid=v)
-        last = states[-1].float()  # (B, T*C, H)
-        bsz = last.shape[0]
-        v_flat = v.reshape(bsz, -1)
-        vf = v_flat.unsqueeze(-1).float()
-        pooled_mean = (last * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
-        mean_feats.append(pooled_mean.cpu().numpy())
-
-        x = c[..., 0].reshape(bsz, -1)  # RAS x in metres: <0 left, >0 right
-        left_m = (v_flat & (x < -midline_threshold_m)).unsqueeze(-1).float()
-        right_m = (v_flat & (x > midline_threshold_m)).unsqueeze(-1).float()
-        mid_m = (v_flat & (x.abs() <= midline_threshold_m)).unsqueeze(-1).float()
-
-        left_pool = (last * left_m).sum(dim=1) / left_m.sum(dim=1).clamp_min(1.0)
-        right_pool = (last * right_m).sum(dim=1) / right_m.sum(dim=1).clamp_min(1.0)
-        mid_pool = (last * mid_m).sum(dim=1) / mid_m.sum(dim=1).clamp_min(1.0)
-        lat_feat = torch.cat(
-            [left_pool, right_pool, left_pool - right_pool, mid_pool], dim=-1
-        )
-        spatial_feats.append(lat_feat.cpu().numpy())
-    return np.concatenate(mean_feats, axis=0), np.concatenate(spatial_feats, axis=0)
+    """Final-layer mean-pool (N, H) and lateralized (N, 4*H) representations."""
+    feats = extract_readout_features(
+        trunk, patches, coords, valid, device=device, batch_size=batch_size,
+        readouts={"last": (-1,)},
+    )
+    return feats["last"]["mean"], feats["last"]["spatial"]
 
 
 def _fit_predict_linear_probe(
@@ -633,6 +832,31 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _format_scan_table(rows: Sequence[Dict[str, Any]]) -> str:
+    """Readout scan: MI and eyes-open/closed spatial BA across layers."""
+    names = ["last", "mid", "last2"]
+    header = (
+        "| Arm | "
+        + " | ".join(f"MI {n} (%)" for n in names)
+        + " | "
+        + " | ".join(f"EC/EO {n} (%)" for n in names)
+        + " |"
+    )
+    lines = [header, "| :--- | " + " | ".join([":---:"] * (2 * len(names))) + " |"]
+    for row in rows:
+        mi = row.get("readouts", {})
+        rest = row.get("rest_readouts", {})
+        cells = [
+            f"{mi[n]['spatial']['balanced_accuracy_mean'] * 100:.2f}" if n in mi else "-"
+            for n in names
+        ] + [
+            f"{rest[n]['spatial']['balanced_accuracy_mean'] * 100:.2f}" if n in rest else "-"
+            for n in names
+        ]
+        lines.append(f"| {row['arm']} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -740,11 +964,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     device = _resolve_device()
     results: List[Dict[str, Any]] = []
 
+    print(f"[probe] Loading eyes-open/closed rest epochs (runs=[1, 2])...")
+    r_patches, r_coords, r_valid, r_labels, r_subjects = load_rest_probe_dataset(
+        probe_subjects=probe_subjs,
+        raw_dir=raw_dir,
+        runs=(1, 2),
+        epoch_seconds=4.0,
+        target_sfreq=256.0,
+        patch_len=patch_len,
+    )
+    print(
+        f"[probe] Loaded {len(r_labels)} rest epochs across "
+        f"{len(set(r_subjects.tolist()))} held-out subjects (shape={tuple(r_patches.shape)})"
+    )
+
+    def _probe_all(
+        feats: Dict[str, Dict[str, np.ndarray]],
+        labels: np.ndarray,
+        subjects: np.ndarray,
+    ) -> Dict[str, Dict[str, Dict[str, float]]]:
+        return {
+            name: {
+                "mean": evaluate_subject_grouped_probe(
+                    f["mean"], labels, subjects, n_folds=5, seed=args.seed, reg_c=1.0
+                ),
+                "spatial": evaluate_subject_grouped_probe(
+                    f["spatial"], labels, subjects, n_folds=5, seed=args.seed, reg_c=0.1
+                ),
+            }
+            for name, f in feats.items()
+        }
+
     for arm_name in args.arms:
         arm_spec = ABLATION_ARMS[arm_name]
         arm_cfg = copy.deepcopy(base_cfg)
         if arm_spec.get("model"):
             arm_cfg["model"].update(arm_spec["model"])
+        if arm_spec.get("masking"):
+            arm_cfg["masking"].update(arm_spec["masking"])
         arm_cfg["objective"].update(arm_spec["objective"])
         arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / arm_name)
 
@@ -760,9 +1017,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             trunk = make_random_init_reference(base_model, seed=args.seed)
         else:
+            mask_cfg = arm_cfg.get("masking", {})
             print(
                 f"[train] {arm_name}: device={device}, max_steps={arm_cfg['trainer']['max_steps']}, "
-                f"stem={arm_cfg['model'].get('stem_type', 'linear')}",
+                f"stem={arm_cfg['model'].get('stem_type', 'linear')}, "
+                f"span={mask_cfg.get('span_choices')} span_prob={mask_cfg.get('span_prob')}, "
+                f"fft={arm_cfg['objective'].get('use_fft', False)}",
                 flush=True,
             )
             trainer = run_pretraining(arm_cfg)
@@ -780,15 +1040,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 torch.cuda.empty_cache()
 
         budget = count_parameter_budget(trunk)
-        mean_feats, spatial_feats = extract_frozen_features(
+        mi_feats = extract_readout_features(
             trunk, p_patches, p_coords, p_valid, device=device, batch_size=32
         )
-        probe_res = evaluate_subject_grouped_probe(
-            mean_feats, p_labels, p_subjects, n_folds=5, seed=args.seed, reg_c=1.0
+        rest_feats = extract_readout_features(
+            trunk, r_patches, r_coords, r_valid, device=device, batch_size=32
         )
-        spatial_probe_res = evaluate_subject_grouped_probe(
-            spatial_feats, p_labels, p_subjects, n_folds=5, seed=args.seed, reg_c=0.1
-        )
+        mi_probes = _probe_all(mi_feats, p_labels, p_subjects)
+        rest_probes = _probe_all(rest_feats, r_labels, r_subjects)
+        probe_res = mi_probes["last"]["mean"]
+        spatial_probe_res = mi_probes["last"]["spatial"]
         results.append(
             {
                 "arm": arm_name,
@@ -796,18 +1057,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "train_metrics": train_metrics,
                 "probe": probe_res,
                 "spatial_probe": spatial_probe_res,
+                "readouts": mi_probes,
+                "rest_readouts": rest_probes,
+                "rest_probe": rest_probes["last"]["mean"],
+                "rest_spatial_probe": rest_probes["last"]["spatial"],
             }
         )
+        rest_sp = rest_probes["last"]["spatial"]
         print(
             f"[{arm_name}] encoder_params={budget['encoder_params']:,} | "
             f"mean BA={probe_res['balanced_accuracy_mean'] * 100:.2f}% "
             f"(norm {probe_res['normalized_ba_mean'] * 100:.2f}%) | "
             f"spatial BA={spatial_probe_res['balanced_accuracy_mean'] * 100:.2f}% "
-            f"(norm {spatial_probe_res['normalized_ba_mean'] * 100:.2f}%)"
+            f"(norm {spatial_probe_res['normalized_ba_mean'] * 100:.2f}%) | "
+            f"EC/EO spatial BA={rest_sp['balanced_accuracy_mean'] * 100:.2f}% | "
+            f"mid spatial BA={mi_probes['mid']['spatial']['balanced_accuracy_mean'] * 100:.2f}% | "
+            f"last2 spatial BA={mi_probes['last2']['spatial']['balanced_accuracy_mean'] * 100:.2f}%"
         )
 
     md_table = _format_markdown_table(results)
+    scan_table = _format_scan_table(results)
     print("\n" + md_table + "\n")
+    print(scan_table + "\n")
 
     summary_payload = {
         "seed": args.seed,
@@ -815,12 +1086,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "train_subjects": train_subjs,
         "val_subjects": val_subjs,
         "probe_subjects": probe_subjs,
+        "rest_probe_labels": {"0": "eyes_open_run1", "1": "eyes_closed_run2"},
         "results": results,
     }
     (work_dir / "ablation_summary.json").write_text(
         json.dumps(summary_payload, indent=2), encoding="utf-8"
     )
-    (work_dir / "ablation_summary.md").write_text(md_table + "\n", encoding="utf-8")
+    (work_dir / "ablation_summary.md").write_text(
+        md_table + "\n\n" + scan_table + "\n", encoding="utf-8"
+    )
     print(f"[done] Saved reports to {work_dir / 'ablation_summary.md'}")
     return 0
 

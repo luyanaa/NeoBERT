@@ -18,11 +18,11 @@ import time
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
 PINNED_COMMIT = "ed8104fd2b7ea69e9b0cf3082b9ace62873f928c"  # exp/kaggle-a0-hybrid
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
-WORK_DIR = "/kaggle/working/eegmmidb_a0_hybrid_check"
+WORK_DIR = "/kaggle/working/eegmmidb_hardmask_fft"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
 
 NUM_SUBJECTS = 105
-ARMS = "A0_random_init A0_random_init_hybrid_stem"
+ARMS = "A0_random_init_hybrid_stem A5_tc_sigreg_hybrid_stem A7_tc_sigreg_hybrid_hard_mask A8_tc_sigreg_hybrid_fft"
 MAX_STEPS = 5000
 
 
@@ -75,10 +75,11 @@ def print_env():
 
 def prune_outputs():
     """Keep results/logs/corpus/small checkpoints; drop re-downloadable bulk."""
-    raw_dir = os.path.join(WORK_DIR, "mne_raw")
-    if os.path.isdir(raw_dir):
-        shutil.rmtree(raw_dir)
-        print("[cleanup] removed mne_raw EDF cache", flush=True)
+    for name in ("mne_raw", "corpus_15s"):
+        bulk = os.path.join(WORK_DIR, name)
+        if os.path.isdir(bulk):
+            shutil.rmtree(bulk)
+            print(f"[cleanup] removed {name}", flush=True)
     runs_dir = os.path.join(WORK_DIR, "runs")
     total = 0
     if os.path.isdir(runs_dir):
@@ -153,6 +154,19 @@ def main():
                 f" | spatial BA={spatial['balanced_accuracy_mean'] * 100:.2f}% "
                 f"+/- {spatial['balanced_accuracy_std'] * 100:.2f} | "
                 f"spatial norm BA={spatial['normalized_ba_mean'] * 100:.2f}%"
+            )
+        readouts = row.get("readouts", {})
+        for name in ("mid", "last2"):
+            if name in readouts:
+                line += (
+                    f" | MI {name} spatial BA="
+                    f"{readouts[name]['spatial']['balanced_accuracy_mean'] * 100:.2f}%"
+                )
+        rest = row.get("rest_readouts", {})
+        if "last" in rest:
+            line += (
+                f" | EC/EO spatial BA="
+                f"{rest['last']['spatial']['balanced_accuracy_mean'] * 100:.2f}%"
             )
         line += f" | stem params={row['budget'].get('input_proj_params', 0):,}"
         print(line, flush=True)
