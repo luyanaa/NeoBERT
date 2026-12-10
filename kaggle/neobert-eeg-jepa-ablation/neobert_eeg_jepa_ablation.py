@@ -16,7 +16,7 @@ import sys
 import time
 
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
-PINNED_COMMIT = "ed8104fd2b7ea69e9b0cf3082b9ace62873f928c"  # exp/kaggle-a0-hybrid
+PINNED_COMMIT = "fd4f12fe75cbfc7e3c1810938224dd60c753dd97"  # exp/kaggle-probe-diag
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
 WORK_DIR = "/kaggle/working/eegmmidb_hardmask_fft"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
