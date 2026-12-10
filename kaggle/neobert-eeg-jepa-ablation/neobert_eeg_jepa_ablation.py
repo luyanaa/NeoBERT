@@ -16,13 +16,13 @@ import sys
 import time
 
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
-PINNED_COMMIT = "4daf4f51bf3e5c0bc6bb01024040e30fa6978510"  # exp/kaggle-105subj-5000
+PINNED_COMMIT = "ed8104fd2b7ea69e9b0cf3082b9ace62873f928c"  # exp/kaggle-a0-hybrid
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
-WORK_DIR = "/kaggle/working/eegmmidb_tiny_ablation"
+WORK_DIR = "/kaggle/working/eegmmidb_a0_hybrid_check"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
 
 NUM_SUBJECTS = 105
-ARMS = "A0_random_init A2_tc_sigreg A3_tc_sigreg_denoising A5_tc_sigreg_hybrid_stem A6_tc_sigreg_denoising_hybrid_stem"
+ARMS = "A0_random_init A0_random_init_hybrid_stem"
 MAX_STEPS = 5000
 
 
