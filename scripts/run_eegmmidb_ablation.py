@@ -29,6 +29,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -181,6 +182,46 @@ def _load_eegbci_files(subject: int, runs: Sequence[int], raw_dir: Path) -> List
     )
 
 
+def _download_subjects_parallel(
+    subjects: Sequence[int],
+    runs: Sequence[int],
+    raw_dir: Path,
+    workers: int = 8,
+) -> Dict[int, List[str]]:
+    """Download all (subject, run) EDFs concurrently.
+
+    PhysioNet throttles per-connection throughput (~35 s/subject serially);
+    per-subject parallelism cuts the 105-subject fetch from ~1 h to minutes.
+    Failures are collected per subject instead of aborting the batch.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    subjects = sorted(set(int(s) for s in subjects))
+    fetched: Dict[int, List[str]] = {}
+    failures: Dict[int, str] = {}
+
+    def _one(subj: int):
+        try:
+            return subj, _load_eegbci_files(subj, runs, raw_dir), None
+        except Exception as exc:  # noqa: BLE001 - per-subject isolation
+            return subj, None, str(exc)
+
+    t0 = time.time()
+    print(f"[download] Fetching {len(subjects)} subjects x {len(runs)} runs with {workers} workers...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for subj, files, err in pool.map(_one, subjects):
+            if err is None:
+                fetched[subj] = files
+            else:
+                failures[subj] = err
+                print(f"  [warn] subject {subj:03d} download failed: {err}")
+    print(
+        f"[download] {len(fetched)}/{len(subjects)} subjects ready in {(time.time() - t0) / 60.0:.1f} min"
+    )
+    return fetched
+
+
+
 def _read_and_standardize_raw(edf_path: str):
     import mne
 
@@ -248,12 +289,11 @@ def build_eegmmidb_corpus(
     split_map.update({s: "val" for s in val_subjects})
 
     total_windows = 0
+    downloaded = _download_subjects_parallel(sorted(split_map), runs, raw_dir)
     for subj in sorted(split_map):
         split = split_map[subj]
-        try:
-            files = _load_eegbci_files(subj, runs, raw_dir)
-        except Exception as exc:
-            print(f"  [warn] subject {subj:03d} download failed: {exc}")
+        files = downloaded.get(subj)
+        if not files:
             continue
         for run_idx, edf_path in zip(runs, files):
             try:
@@ -310,11 +350,10 @@ def load_probe_dataset(
         - epoch_samples / 2.0
     ) / target_sfreq
 
+    downloaded = _download_subjects_parallel(probe_subjects, runs, raw_dir)
     for subj in probe_subjects:
-        try:
-            files = _load_eegbci_files(subj, runs, raw_dir)
-        except Exception as exc:
-            print(f"  [warn] probe subject {subj:03d} download failed: {exc}")
+        files = downloaded.get(int(subj))
+        if not files:
             continue
 
         for edf_path in files:

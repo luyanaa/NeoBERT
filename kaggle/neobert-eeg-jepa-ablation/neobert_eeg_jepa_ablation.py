@@ -16,13 +16,14 @@ import sys
 import time
 
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
-PINNED_COMMIT = "888054fefd93772eda03f4c1a3d9fedac732a257"
+PINNED_COMMIT = ""  # empty = resolve origin/main at runtime
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
 WORK_DIR = "/kaggle/working/eegmmidb_tiny_ablation"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
 
-NUM_SUBJECTS = 30
-ARMS = "A0_random_init A1_vicreg A2_tc_sigreg A3_tc_sigreg_denoising"
+NUM_SUBJECTS = 105
+ARMS = "A0_random_init A2_tc_sigreg A3_tc_sigreg_denoising A5_tc_sigreg_hybrid_stem A6_tc_sigreg_denoising_hybrid_stem"
+MAX_STEPS = 5000
 
 
 def run(cmd, **kwargs):
@@ -52,11 +53,12 @@ def clone_repo():
     if os.path.isdir(REPO_DIR):
         shutil.rmtree(REPO_DIR)
     run(["git", "clone", "-q", REPO_URL, REPO_DIR])
-    run(["git", "checkout", "-q", PINNED_COMMIT], cwd=REPO_DIR)
+    if PINNED_COMMIT:
+        run(["git", "checkout", "-q", PINNED_COMMIT], cwd=REPO_DIR)
     head = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_DIR, text=True
     ).strip()
-    if head != PINNED_COMMIT:
+    if PINNED_COMMIT and head != PINNED_COMMIT:
         raise RuntimeError(f"clone HEAD {head} != pinned {PINNED_COMMIT}")
     print(f"[setup] repo at {head}", flush=True)
 
@@ -140,12 +142,20 @@ def main():
     print("\n=== FINAL RESULTS ===", flush=True)
     for row in summary["results"]:
         probe = row["probe"]
-        print(
-            f"{row['arm']}: probe BA={probe['balanced_accuracy_mean'] * 100:.2f}% "
+        spatial = row.get("spatial_probe") or {}
+        line = (
+            f"{row['arm']}: mean BA={probe['balanced_accuracy_mean'] * 100:.2f}% "
             f"+/- {probe['balanced_accuracy_std'] * 100:.2f} | "
-            f"norm BA={probe['normalized_ba_mean'] * 100:.2f}%",
-            flush=True,
+            f"mean norm BA={probe['normalized_ba_mean'] * 100:.2f}%"
         )
+        if spatial:
+            line += (
+                f" | spatial BA={spatial['balanced_accuracy_mean'] * 100:.2f}% "
+                f"+/- {spatial['balanced_accuracy_std'] * 100:.2f} | "
+                f"spatial norm BA={spatial['normalized_ba_mean'] * 100:.2f}%"
+            )
+        line += f" | stem params={row['budget'].get('input_proj_params', 0):,}"
+        print(line, flush=True)
     print(f"[done] total wall time {(time.time() - t0) / 60.0:.1f} min", flush=True)
 
 
