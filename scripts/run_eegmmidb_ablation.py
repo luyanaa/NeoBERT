@@ -70,6 +70,13 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
         "train": False,
         "objective": {},
     },
+    "A0_random_init_hybrid_stem": {
+        "train": False,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "objective": {},
+    },
     "A1_vicreg": {
         "train": True,
         "objective": {
@@ -594,7 +601,14 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
             for r in rows
             if r["arm"] == "A0_random_init"
         ),
-        0.0,
+        next(
+            (
+                r["spatial_probe"]["normalized_ba_mean"]
+                for r in rows
+                if r["arm"] == "A0_random_init_hybrid_stem"
+            ),
+            0.0,
+        ),
     )
     for row in rows:
         p = row["probe"]
@@ -694,16 +708,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"| pretrain_val={len(val_subjs)} | heldout_probe={len(probe_subjs)}"
     )
 
-    build_eegmmidb_corpus(
-        corpus_dir=corpus_dir,
-        raw_dir=raw_dir,
-        train_subjects=train_subjs,
-        val_subjects=val_subjs,
-        runs=ALL_RUNS,
-        window_seconds=15.0,
-        target_sfreq=256.0,
-        rebuild=args.rebuild_corpus,
-    )
+    if any(ABLATION_ARMS[a]["train"] for a in args.arms):
+        build_eegmmidb_corpus(
+            corpus_dir=corpus_dir,
+            raw_dir=raw_dir,
+            train_subjects=train_subjs,
+            val_subjects=val_subjs,
+            runs=ALL_RUNS,
+            window_seconds=15.0,
+            target_sfreq=256.0,
+            rebuild=args.rebuild_corpus,
+        )
+    else:
+        print("[corpus] Skipping pretraining corpus build (no trainable arms requested)")
 
     patch_len = int(base_cfg["model"]["patch_len"])
     print(f"[probe] Loading held-out Left/Right MI epochs (runs={list(MI_LR_RUNS)})...")

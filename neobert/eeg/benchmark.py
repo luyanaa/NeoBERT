@@ -26,6 +26,7 @@ before trusting a report.
 from __future__ import annotations
 
 import copy
+import hashlib
 import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -161,19 +162,34 @@ def count_parameter_budget(
     }
 
 
+def _module_seed(seed: int, name: str) -> int:
+    """Stable per-module seed so equally named modules init identically.
+
+    ``reset_parameters`` consumes the global RNG, so a stem with extra
+    branches would shift every downstream block's draw and turn an
+    architecture comparison into a seed comparison.
+    """
+    digest = hashlib.blake2b(f"{int(seed)}:{name}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big")
+
+
 def make_random_init_reference(model: nn.Module, seed: int = 0) -> nn.Module:
     """Clone ``model`` with fresh random weights, frozen in eval mode.
 
     Implements NeuroAtlas's unified random-init control to separate genuine
-    pretraining gain from architecture + probe capacity.
+    pretraining gain from architecture + probe capacity.  Weights are drawn
+    per module name (``_module_seed``), so two variants that differ only in
+    the stem keep identical encoder initialisations.  Bare parameters owned by
+    the root (``mask_token``, registers) are construction-time draws and are
+    left alone; they are inert when the probe runs with ``mask=None``.
     """
     ref = copy.deepcopy(model)
     state = torch.random.get_rng_state()
     try:
-        torch.manual_seed(int(seed))
-        for module in ref.modules():
+        for name, module in ref.named_modules():
             reset = getattr(module, "reset_parameters", None)
             if callable(reset):
+                torch.manual_seed(_module_seed(seed, name))
                 reset()
     finally:
         torch.random.set_rng_state(state)
