@@ -29,16 +29,21 @@ from torch.nn import functional as F
 from .ema import EMATarget
 from .heads import (
     CFMHead,
+    DiCTTransform,
     FFTMagnitudeHead,
     LatentPredictor,
     PatchDecoder,
     Pooler,
     ProjectionHead,
     QuantileDecoder,
+    StimulusHead,
     SubjectAdversary,
     SummaryPredictor,
+    dict_loss,
     make_patch_window,
     pinball_loss,
+    sigreg_loss,
+    stimulus_loss,
     vicreg_loss,
     weighted_reconstruction_loss,
 )
@@ -55,6 +60,9 @@ class EEGBatch:
     seconds relative to the window centre.
     ``mask``: ``(B, T_w, C)`` or ``(B, T_w * C)`` boolean, ``True`` = masked.
     ``valid``: same shape, ``True`` = real token (padding is ``False``).
+    ``stimulus``: ``(B, stimulus_dim)`` frozen extractor features for the
+    window's time-locked stimulus, plus ``(B,)`` boolean ``stimulus_valid``.
+    Windows from studies without a stimulus carry no row and are skipped.
     """
 
     patches: torch.Tensor
@@ -67,6 +75,12 @@ class EEGBatch:
     patches2: Optional[torch.Tensor] = None
     coords2: Optional[torch.Tensor] = None
     subject_ids: Optional[torch.Tensor] = None
+    stimulus: Optional[torch.Tensor] = None
+    stimulus_valid: Optional[torch.Tensor] = None
+    # Optional artifact-cleaned target view (EEG-X Denoising-JEPA): online
+    # trunk sees noisy ``patches``, while EMA teacher & reconstruction heads
+    # supervise against ``target_patches``.
+    target_patches: Optional[torch.Tensor] = None
 
 
 def _as_states(output) -> Tuple[torch.Tensor, ...]:
@@ -134,14 +148,28 @@ def representation_diagnostics(
     with torch.autocast(device_type=device.type, enabled=False):
         std = x.std(dim=0, unbiased=False)
         centered = x - x.mean(dim=0, keepdim=True)
-        cov = (centered.t() @ centered) / float(n)
-        if cov.device.type == "mps":
-            eigvals = torch.linalg.eigvalsh(cov.float().cpu()).to(device)
+        if not bool(torch.isfinite(centered).all()):
+            singular = None
         else:
-            eigvals = torch.linalg.eigvalsh(cov.float())
-    singular = eigvals.clamp_min(0.0).sqrt()
-    total = singular.sum()
-    if float(total) > 1e-12:
+            try:
+                if centered.device.type == "mps":
+                    # Move to CPU before casting to fp64, and cast back to fp32
+                    # on CPU before moving to MPS (MPS rejects float64).
+                    singular = (
+                        torch.linalg.svdvals(centered.cpu().double())
+                        .float()
+                        .to(device)
+                    )
+                else:
+                    singular = torch.linalg.svdvals(centered.float())
+            except RuntimeError:
+                singular = None
+    if singular is not None:
+        singular = singular.clamp_min(0.0)
+        total = singular.sum()
+    else:
+        total = zero
+    if singular is not None and float(total) > 1e-12:
         probs = singular / total
         entropy = -(probs * probs.clamp_min(1e-12).log()).sum()
         eff_rank = entropy.exp()
@@ -226,6 +254,15 @@ class EEGPretrainObjective(nn.Module):
         # 132-138: comb_z is context summaries + predicted target summaries).
         # Only relevant when a reconstruction head is explicitly enabled.
         decoder_conditioning: str = "encoder",
+        # Stimulus prediction: align the window latent with frozen text/speech/
+        # image/video extractor features.  This is the only objective that ties
+        # the representation to semantics rather than to waveform statistics.
+        # Requires cached target features, so it defaults to off.
+        stimulus_weight: float = 0.0,
+        stimulus_dim: int = 5120,
+        stimulus_intermediate_size: Optional[int] = None,
+        stimulus_loss_type: str = "cosine",
+        stimulus_start_step: int = 0,
         # EEGPT-style full-sequence summary alignment
         # (pretrain/modeling_pretraining.py:518-658): a small temporal
         # transformer predicts per-time-window summaries for every window.
@@ -246,6 +283,26 @@ class EEGPretrainObjective(nn.Module):
         # "ema" is the default JEPA target; "frozen" keeps the initial copy
         # (pEEG-style frozen-teacher ablation).
         teacher_mode: str = "ema",
+        # Online-only corruption for Denoising-JEPA when paired clean shards
+        # are not precomputed: corrupts online input while EMA teacher sees
+        # clean patches (disabled in eval and by default).
+        online_offset_sd: float = 0.0,
+        online_noise_sd: float = 0.0,
+        # Temporally Centered SIGReg (LeJEPA / LeWM Epps-Pulley anti-collapse).
+        sigreg_weight: float = 0.0,
+        sigreg_temporally_centered: bool = True,
+        sigreg_num_slices: int = 64,
+        sigreg_num_knots: int = 17,
+        sigreg_t_max: float = 3.0,
+        sigreg_start_step: int = 0,
+        # EEG-X DiCT parameter-free feature-space reconstruction head.
+        use_dict: bool = False,
+        dict_weight: float = 0.0,
+        dict_start_step: int = 0,
+        dict_num_groups: int = 8,
+        dict_kernels_per_group: int = 8,
+        dict_kernel_size: int = 9,
+        dict_dilations: Sequence[int] = (1, 2, 4),
         # Compute detached anti-collapse diagnostics (std, effective rank, cos).
         compute_diagnostics: bool = True,
     ):
@@ -291,12 +348,16 @@ class EEGPretrainObjective(nn.Module):
             quantile_start_step,
             fft_start_step,
             summary_start_step,
+            sigreg_start_step,
+            dict_start_step,
         ):
             if start < 0:
                 raise ValueError("loss start steps must be >= 0")
         for name, value in {
             "jepa_weight": jepa_weight,
             "vicreg_weight": vicreg_weight,
+            "sigreg_weight": sigreg_weight,
+            "dict_weight": dict_weight,
             "cfm_weight": cfm_weight,
             "mae_weight": mae_weight,
             "contrastive_weight": contrastive_weight,
@@ -328,6 +389,16 @@ class EEGPretrainObjective(nn.Module):
         self.patch_loss_windowing = str(patch_loss_windowing)
         self.target_offset_sd = float(target_offset_sd)
         self.target_noise_sd = float(target_noise_sd)
+        self.online_offset_sd = float(online_offset_sd)
+        self.online_noise_sd = float(online_noise_sd)
+        self.sigreg_weight = float(sigreg_weight)
+        self.sigreg_temporally_centered = bool(sigreg_temporally_centered)
+        self.sigreg_num_slices = int(sigreg_num_slices)
+        self.sigreg_num_knots = int(sigreg_num_knots)
+        self.sigreg_t_max = float(sigreg_t_max)
+        self.sigreg_start_step = int(sigreg_start_step)
+        self.dict_weight = float(dict_weight)
+        self.dict_start_step = int(dict_start_step)
         self.visible_weight = float(visible_weight)
         self.content_aware_alpha = float(content_aware_alpha)
         self.content_threshold = float(content_threshold)
@@ -367,14 +438,33 @@ class EEGPretrainObjective(nn.Module):
         self.predictors = nn.ModuleList(
             LatentPredictor(hidden_size, predictor_size) for _ in depths
         )
+        trunk_cfg = getattr(trunk, "config", None)
+        rope_min_wl = float(getattr(trunk_cfg, "rope_min_wavelength", 0.125))
+        rope_max_wl = float(getattr(trunk_cfg, "rope_max_wavelength", 8.0))
         self.cfm = (
-            CFMHead(hidden_size=hidden_size, patch_len=patch_len)
+            CFMHead(
+                hidden_size=hidden_size,
+                patch_len=patch_len,
+                min_wavelength=rope_min_wl,
+                max_wavelength=rope_max_wl,
+            )
             if use_cfm
             else None
         )
+        self._use_decoder = bool(use_decoder)
         self.decoder = (
             PatchDecoder(hidden_size=hidden_size, patch_len=patch_len)
-            if use_decoder
+            if (use_decoder or use_dict)
+            else None
+        )
+        self.dict_transform = (
+            DiCTTransform(
+                num_groups=dict_num_groups,
+                kernels_per_group=dict_kernels_per_group,
+                kernel_size=dict_kernel_size,
+                dilations=dict_dilations,
+            )
+            if use_dict
             else None
         )
 
@@ -422,6 +512,23 @@ class EEGPretrainObjective(nn.Module):
             else None
         )
 
+        if stimulus_weight < 0.0:
+            raise ValueError("stimulus_weight must be >= 0")
+        if stimulus_loss_type not in ("cosine", "smooth_l1"):
+            raise ValueError("stimulus_loss_type must be 'cosine' or 'smooth_l1'")
+        self.stimulus_weight = float(stimulus_weight)
+        self.stimulus_start_step = int(stimulus_start_step)
+        self.stimulus_loss_type = str(stimulus_loss_type)
+        self.stimulus = (
+            StimulusHead(
+                hidden_size=hidden_size,
+                stimulus_dim=stimulus_dim,
+                intermediate_size=stimulus_intermediate_size,
+            )
+            if stimulus_weight > 0
+            else None
+        )
+
         if summary_weight > 0:
             intermediate = (
                 int(summary_intermediate_size)
@@ -438,6 +545,8 @@ class EEGPretrainObjective(nn.Module):
                 intermediate_size=intermediate,
                 depth=summary_depth,
                 dropout=0.0,
+                min_wavelength=rope_min_wl,
+                max_wavelength=rope_max_wl,
             )
         else:
             self.summary = None
@@ -497,9 +606,13 @@ class EEGPretrainObjective(nn.Module):
         base = {
             "jepa": self.jepa_weight,
             "vicreg": self.vicreg_weight,
+            "sigreg": self.sigreg_weight,
             "visible": self.visible_weight,
             "cfm": self.cfm_weight if self.cfm is not None else 0.0,
             "mae": self.mae_weight if self.decoder is not None else 0.0,
+            "dict": (
+                self.dict_weight if self.dict_transform is not None else 0.0
+            ),
             "contrastive": (
                 self.contrastive_weight if self.projection is not None else 0.0
             ),
@@ -509,11 +622,17 @@ class EEGPretrainObjective(nn.Module):
             ),
             "fft": self.fft_weight if self.fft_head is not None else 0.0,
             "summary": self.summary_weight if self.summary is not None else 0.0,
+            "stimulus": (
+                self.stimulus_weight if self.stimulus is not None else 0.0
+            ),
         }
         weights = {
             "jepa": self._gate(base["jepa"], self.jepa_start_step, step),
             "vicreg": self._gate(
                 base["vicreg"], self.jepa_start_step, step
+            ),
+            "sigreg": self._gate(
+                base["sigreg"], self.sigreg_start_step, step
             ),
             "visible": self._gate(
                 base["visible"], self.jepa_start_step, step
@@ -525,6 +644,7 @@ class EEGPretrainObjective(nn.Module):
                 self.cfm_warmup_steps,
             ),
             "mae": self._gate(base["mae"], self.mae_start_step, step),
+            "dict": self._gate(base["dict"], self.dict_start_step, step),
             "contrastive": self._gate(
                 base["contrastive"], self.contrastive_start_step, step
             ),
@@ -537,6 +657,9 @@ class EEGPretrainObjective(nn.Module):
             "fft": self._gate(base["fft"], self.fft_start_step, step),
             "summary": self._gate(
                 base["summary"], self.summary_start_step, step
+            ),
+            "stimulus": self._gate(
+                base["stimulus"], self.stimulus_start_step, step
             ),
         }
         if self.renormalize_active:
@@ -584,35 +707,51 @@ class EEGPretrainObjective(nn.Module):
                 )
         return momentum
 
+    def _apply_view_noise(
+        self,
+        tokens: torch.Tensor,
+        valid: torch.Tensor,
+        grid: Tuple[int, int],
+        offset_sd: float,
+        noise_sd: float,
+    ) -> torch.Tensor:
+        if not self.training or (offset_sd <= 0 and noise_sd <= 0):
+            return tokens
+        batch, num_tokens, patch = tokens.shape
+        times, channels = grid
+        x = tokens.reshape(batch, times, channels, patch)
+        v = valid.reshape(batch, times, channels, 1).to(x.dtype)
+        if offset_sd > 0:
+            offset = (
+                torch.randn(batch, 1, channels, 1, device=x.device, dtype=x.dtype)
+                * offset_sd
+            )
+            x = x + offset * v
+        if noise_sd > 0:
+            x = x + torch.randn_like(x) * noise_sd * v
+        return x.reshape(batch, num_tokens, patch)
+
+    def _augment_online(
+        self,
+        tokens: torch.Tensor,
+        valid: torch.Tensor,
+        grid: Tuple[int, int],
+    ) -> torch.Tensor:
+        """Online-only noise injection for asymmetric Denoising-JEPA."""
+        return self._apply_view_noise(
+            tokens, valid, grid, self.online_offset_sd, self.online_noise_sd
+        )
+
     def _augment_target(
         self,
         tokens: torch.Tensor,
         valid: torch.Tensor,
         grid: Tuple[int, int],
     ) -> torch.Tensor:
-        """Mild target-view augmentation (brain2qwerty augmentations.py:15-90).
-
-        A per-channel constant offset and white noise make the EMA view a
-        different draw from the online view; both are disabled in eval and by
-        default (set target_offset_sd / target_noise_sd to enable).
-        """
-        if not self.training or (
-            self.target_offset_sd <= 0 and self.target_noise_sd <= 0
-        ):
-            return tokens
-        batch, num_tokens, patch = tokens.shape
-        times, channels = grid
-        x = tokens.reshape(batch, times, channels, patch)
-        v = valid.reshape(batch, times, channels, 1).to(x.dtype)
-        if self.target_offset_sd > 0:
-            offset = (
-                torch.randn(batch, 1, channels, 1, device=x.device, dtype=x.dtype)
-                * self.target_offset_sd
-            )
-            x = x + offset * v
-        if self.target_noise_sd > 0:
-            x = x + torch.randn_like(x) * self.target_noise_sd * v
-        return x.reshape(batch, num_tokens, patch)
+        """Mild target-view augmentation (brain2qwerty augmentations.py:15-90)."""
+        return self._apply_view_noise(
+            tokens, valid, grid, self.target_offset_sd, self.target_noise_sd
+        )
 
     def _check_taps(
         self, states: Tuple[torch.Tensor, ...], batch: int, tokens: int, name: str
@@ -660,6 +799,7 @@ class EEGPretrainObjective(nn.Module):
         step: int = 0,
         total_steps: Optional[int] = None,
         subject_alpha: float = 0.0,
+        compute_diagnostics: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
         patches = batch.patches
         if patches.dim() != 4:
@@ -730,16 +870,27 @@ class EEGPretrainObjective(nn.Module):
             reconstruct_mask = reconstruct_mask & loss_mask
         has_reconstruct = bool(reconstruct_mask.any())
 
+        if batch.target_patches is not None:
+            if batch.target_patches.shape != patches.shape:
+                raise ValueError("target_patches must match patches")
+            target_raw_tokens = (
+                batch.target_patches.to(device=tokens.device, dtype=tokens.dtype)
+                .reshape(batch_size, num_tokens, patch_len)
+            )
+        else:
+            target_raw_tokens = tokens
+
+        online_tokens = self._augment_online(tokens, valid, grid)
         online_states = _as_states(
             self.trunk(
-                tokens, coords=coords, mask=mask, valid=valid, grid=grid
+                online_tokens, coords=coords, mask=mask, valid=valid, grid=grid
             )
         )
         with torch.no_grad(), torch.autocast(
             device_type=tokens.device.type, enabled=False
         ):
             target_tokens = self._augment_target(
-                tokens.float(), valid, grid
+                target_raw_tokens.float(), valid, grid
             )
             target_states = _as_states(
                 self.target(
@@ -798,7 +949,7 @@ class EEGPretrainObjective(nn.Module):
                 predictions_by_depth[index].append(prediction)
             visible_loss = visible_loss / len(self.predictors)
 
-        if any(predictions_by_depth):
+        if self.vicreg_weight > 0 and any(predictions_by_depth):
             terms = [
                 vicreg_loss(torch.cat(predictions, dim=0))["loss"]
                 for predictions in predictions_by_depth
@@ -806,6 +957,19 @@ class EEGPretrainObjective(nn.Module):
             ]
             if terms:
                 vicreg = sum(terms) / len(terms)
+
+        sigreg = zero
+        if self.sigreg_weight > 0 and bool(valid.any()):
+            sigreg = sigreg_loss(
+                online_taps[-1].reshape(
+                    batch_size, num_times, channels, self.hidden_size
+                ),
+                valid=valid.reshape(batch_size, num_times, channels),
+                temporally_centered=self.sigreg_temporally_centered,
+                num_slices=self.sigreg_num_slices,
+                num_knots=self.sigreg_num_knots,
+                t_max=self.sigreg_t_max,
+            )
 
         # EEGPT full-sequence summary alignment: pool the visible channels in
         # every window, replace fully-targeted windows with a learned mask
@@ -942,13 +1106,43 @@ class EEGPretrainObjective(nn.Module):
                         summary_loss + summary_view_loss
                     )
 
+        stimulus_loss_value = zero
+        if self.stimulus is not None and batch.stimulus is not None:
+            last = online_taps[-1].float()
+            token_weights = valid.to(last.dtype).unsqueeze(-1)
+            pooled = (last * token_weights).sum(dim=1) / token_weights.sum(
+                dim=1
+            ).clamp_min(1.0)
+            target_features = batch.stimulus.to(pooled.device).float()
+            if target_features.shape[0] != batch_size:
+                raise ValueError(
+                    "stimulus must be (batch, stimulus_dim), got "
+                    f"{tuple(target_features.shape)} for batch={batch_size}"
+                )
+            if target_features.shape[1] != self.stimulus.stimulus_dim:
+                raise ValueError(
+                    f"stimulus width {target_features.shape[1]} does not match "
+                    f"stimulus_dim={self.stimulus.stimulus_dim}"
+                )
+            row_valid = (
+                torch.ones(batch_size, dtype=torch.bool, device=pooled.device)
+                if batch.stimulus_valid is None
+                else batch.stimulus_valid.to(pooled.device).bool()
+            )
+            if bool(row_valid.any()):
+                stimulus_loss_value = stimulus_loss_value + stimulus_loss(
+                    self.stimulus(pooled[row_valid]),
+                    target_features[row_valid],
+                    self.stimulus_loss_type,
+                )
+
         cfm_loss = zero
         if self.cfm is not None and has_reconstruct:
             hidden_masked = self._reconstruct_features(
                 online_taps[-1], reconstruct_mask
             )
             coords_masked = coords[reconstruct_mask].float()
-            target_patch = tokens[reconstruct_mask].float()
+            target_patch = target_raw_tokens[reconstruct_mask].float()
             source = torch.randn_like(target_patch)
             flow = torch.rand(
                 target_patch.shape[0], 1, device=target_patch.device
@@ -967,29 +1161,35 @@ class EEGPretrainObjective(nn.Module):
             )
 
         mae_loss = zero
+        dict_loss_value = zero
         if self.decoder is not None and has_reconstruct:
             hidden_reconstruct = self._reconstruct_features(
                 online_taps[-1], reconstruct_mask
             )
             prediction = self.decoder(hidden_reconstruct)
-            target_patch = tokens[reconstruct_mask].float()
-            error = F.smooth_l1_loss(
-                prediction.float(), target_patch, reduction="none"
-            )
-            mae_loss = weighted_reconstruction_loss(
-                error,
-                target_patch,
-                self.patch_weight,
-                self.content_aware_alpha,
-                self.content_threshold,
-            )
+            target_patch = target_raw_tokens[reconstruct_mask].float()
+            if self._use_decoder or self.mae_weight > 0:
+                error = F.smooth_l1_loss(
+                    prediction.float(), target_patch, reduction="none"
+                )
+                mae_loss = weighted_reconstruction_loss(
+                    error,
+                    target_patch,
+                    self.patch_weight,
+                    self.content_aware_alpha,
+                    self.content_threshold,
+                )
+            if self.dict_transform is not None:
+                dict_loss_value = dict_loss(
+                    prediction, target_patch, self.dict_transform
+                )
 
         quantile_loss_value = zero
         if self.quantile_decoder is not None and has_reconstruct:
             hidden_reconstruct = self._reconstruct_features(
                 online_taps[-1], reconstruct_mask
             )
-            target_patch = tokens[reconstruct_mask].float()
+            target_patch = target_raw_tokens[reconstruct_mask].float()
             prediction = self.quantile_decoder(hidden_reconstruct)
             error = pinball_loss(
                 prediction, target_patch, self.quantiles, reduction="none"
@@ -1007,7 +1207,7 @@ class EEGPretrainObjective(nn.Module):
             hidden_reconstruct = self._reconstruct_features(
                 online_taps[-1], reconstruct_mask
             )
-            target_patch = tokens[reconstruct_mask].float()
+            target_patch = target_raw_tokens[reconstruct_mask].float()
             prediction = self.fft_head(hidden_reconstruct)
             magnitude = torch.log1p(
                 torch.fft.rfft(
@@ -1070,17 +1270,25 @@ class EEGPretrainObjective(nn.Module):
         total = (
             weights["jepa"] * jepa_loss
             + weights["vicreg"] * vicreg
+            + weights["sigreg"] * sigreg
             + weights["visible"] * visible_loss
             + weights["cfm"] * cfm_loss
             + weights["mae"] * mae_loss
+            + weights["dict"] * dict_loss_value
             + weights["quantile"] * quantile_loss_value
             + weights["fft"] * fft_loss_value
             + weights["summary"] * summary_loss
+            + weights["stimulus"] * stimulus_loss_value
             + weights["contrastive"] * contrastive_loss
             + weights["subject"] * subject_loss
         )
 
-        if self.compute_diagnostics:
+        run_diag = (
+            self.compute_diagnostics
+            if compute_diagnostics is None
+            else bool(compute_diagnostics)
+        )
+        if run_diag:
             diag = representation_diagnostics(
                 online_taps[-1], target_taps[-1], valid=valid
             )
@@ -1097,13 +1305,16 @@ class EEGPretrainObjective(nn.Module):
             "loss": total,
             "jepa_loss": jepa_loss,
             "vicreg_loss": vicreg,
+            "sigreg_loss": sigreg,
             "visible_loss": visible_loss,
             "cfm_loss": cfm_loss,
             "mae_loss": mae_loss,
+            "dict_loss": dict_loss_value,
             "quantile_loss": quantile_loss_value,
             "fft_loss": fft_loss_value,
             "summary_loss": summary_loss,
             "summary_view_loss": summary_view_loss,
+            "stimulus_loss": stimulus_loss_value,
             "contrastive_loss": contrastive_loss,
             "subject_loss": subject_loss,
             "repr_std_mean": diag["repr_std_mean"],

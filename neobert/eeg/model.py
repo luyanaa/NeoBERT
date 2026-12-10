@@ -22,7 +22,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .block import HybridStack, RMSNorm
+from .block import HybridStack, RMSNorm, _sdpa
 from .stem import PatchStem
 
 __all__ = ["EEGModelConfig", "EEGNeoBERT", "LUNAEGNeoBERT"]
@@ -440,23 +440,14 @@ class _CrossAttention(nn.Module):
             safe = key_valid | ~has_valid.unsqueeze(-1)
             attn_mask = safe[:, None, None, :]
 
-        if q.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            with torch.autocast(device_type="mps", enabled=False):
-                out = F.scaled_dot_product_attention(
-                    q.float(),
-                    k.float(),
-                    v.float(),
-                    attn_mask=attn_mask,
-                    dropout_p=self.attn_dropout if self.training else 0.0,
-                ).to(q.dtype)
-        else:
-            out = F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_dropout if self.training else 0.0,
-            )
+        out = _sdpa(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
         if has_valid is not None:
             out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(rows, num_q, hidden)

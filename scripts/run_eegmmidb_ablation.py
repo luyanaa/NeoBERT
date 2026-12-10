@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Auto-fetch PhysioNet EEGMMIDB via MNE, build 15 s shards, run Tiny JEPA
+ablations (A0 Random Init, A1 VICReg, A2 TC-SIGReg, A3 + Denoising-JEPA,
+optional A4 + DiCT), and evaluate on strictly held-out subjects with a frozen
+linear probe.
+
+Example (fast 30-subject run, ~450 MB download, 2000 steps per arm):
+    .venv/bin/python scripts/run_eegmmidb_ablation.py \
+        --config conf/eeg_tiny_ablation.yaml \
+        --num-subjects 30 \
+        --max-steps 2000
+
+Full 109-subject run:
+    .venv/bin/python scripts/run_eegmmidb_ablation.py \
+        --config conf/eeg_tiny_ablation.yaml \
+        --num-subjects 109 \
+        --max-steps 5000
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import gc
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+import yaml
+
+from neobert.eeg.benchmark import (
+    count_parameter_budget,
+    make_random_init_reference,
+    normalized_balanced_accuracy,
+)
+from neobert.eeg.data import (
+    EEGRecord,
+    canonicalize_coords,
+    coords_from_names,
+    preprocess_record,
+)
+from neobert.eeg.model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
+from neobert.eeg.pipeline import run_pretraining
+from neobert.eeg.preprocess import PreprocessConfig
+from neobert.eeg.shards import ShardWriter, verify_shard_corpus
+
+# Known EEGMMIDB subjects with 128 Hz or malformed annotation runs.
+KNOWN_PROBLEMATIC_SUBJECTS = {88, 89, 92, 100}
+
+# Runs 4, 8, 12 are Motor Imagery: T1 = left fist, T2 = right fist.
+MI_LR_RUNS = (4, 8, 12)
+ALL_RUNS = tuple(range(1, 15))
+
+ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
+    "A0_random_init": {
+        "train": False,
+        "objective": {},
+    },
+    "A1_vicreg": {
+        "train": True,
+        "objective": {
+            "vicreg_weight": 0.05,
+            "sigreg_weight": 0.0,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A2_tc_sigreg": {
+        "train": True,
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A3_tc_sigreg_denoising": {
+        "train": True,
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.15,
+            "online_offset_sd": 0.10,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A4_tc_sigreg_denoising_dict": {
+        "train": True,
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.15,
+            "online_offset_sd": 0.10,
+            "use_dict": True,
+            "dict_weight": 0.05,
+        },
+    },
+}
+
+
+def _select_subjects(num_subjects: int, seed: int) -> Tuple[List[int], List[int], List[int]]:
+    """Deterministically split EEGMMIDB subjects into pretrain-train / pretrain-val / probe."""
+    pool = [s for s in range(1, 110) if s not in KNOWN_PROBLEMATIC_SUBJECTS]
+    if num_subjects > len(pool):
+        num_subjects = len(pool)
+    selected = pool[:num_subjects]
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(selected).tolist()
+
+    n_probe = max(5, int(round(len(perm) * 0.2)))
+    if len(perm) - n_probe < 4:
+        n_probe = max(2, len(perm) // 3)
+    probe_subjects = sorted(perm[:n_probe])
+    pretrain_pool = perm[n_probe:]
+
+    n_val = max(1, int(round(len(pretrain_pool) * 0.1)))
+    val_subjects = sorted(pretrain_pool[:n_val])
+    train_subjects = sorted(pretrain_pool[n_val:])
+    return train_subjects, val_subjects, probe_subjects
+
+
+def _load_eegbci_files(subject: int, runs: Sequence[int], raw_dir: Path) -> List[str]:
+    import mne
+
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    return list(
+        mne.datasets.eegbci.load_data(
+            subject, list(runs), path=str(raw_dir), update_path=False, verbose=False
+        )
+    )
+
+
+def _read_and_standardize_raw(edf_path: str):
+    import mne
+
+    raw = mne.io.read_raw_edf(edf_path, preload=True, verbose=False)
+    mne.datasets.eegbci.standardize(raw)
+    montage = mne.channels.make_standard_montage("standard_1005")
+    raw.set_montage(montage, on_missing="ignore")
+    raw.pick("eeg")
+    return raw
+
+
+def _extract_coords_from_raw(raw) -> np.ndarray:
+    names = list(raw.ch_names)
+    montage = raw.get_montage()
+    positions = montage.get_positions()["ch_pos"] if montage is not None else {}
+    if all(name in positions and np.all(np.isfinite(positions[name])) for name in names):
+        xyz = np.asarray([positions[name] for name in names], dtype=np.float32)
+        return canonicalize_coords(torch.from_numpy(xyz)).numpy()[:, :3]
+    return coords_from_names(names, strict=False).numpy()[:, :3]
+
+
+def build_eegmmidb_corpus(
+    *,
+    corpus_dir: Path,
+    raw_dir: Path,
+    train_subjects: Sequence[int],
+    val_subjects: Sequence[int],
+    runs: Sequence[int],
+    window_seconds: float = 15.0,
+    target_sfreq: float = 256.0,
+    rebuild: bool = False,
+) -> Dict[str, Any]:
+    """Download EEGMMIDB runs for pretrain subjects and write Layer-2 shards."""
+    meta_path = corpus_dir / "build_meta.json"
+    if meta_path.is_file() and not rebuild:
+        print(f"[corpus] Reusing existing shard corpus at {corpus_dir}")
+        verify_shard_corpus(corpus_dir)
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    print(
+        f"[corpus] Building {window_seconds:.1f}s shards at {corpus_dir} "
+        f"(train={len(train_subjects)} subj, val={len(val_subjects)} subj, runs={list(runs)})"
+    )
+    preprocess_cfg = PreprocessConfig(
+        target_sfreq=target_sfreq,
+        bandpass=(0.5, 45.0),
+        highpass_before_resample=0.5,
+        notch_freqs=(50.0, 60.0),
+        window_seconds=window_seconds,
+        window_stride_seconds=window_seconds,
+        max_abs_uv=500.0,
+        min_std_uv=0.1,
+        max_constant_frac=0.20,
+        min_valid_channel_frac=0.50,
+        min_valid_channels=8,
+        allow_sparse=False,
+    )
+    writer = ShardWriter(
+        root_dir=corpus_dir,
+        config=preprocess_cfg,
+        manifest_format="parquet",
+    )
+
+    split_map = {s: "train" for s in train_subjects}
+    split_map.update({s: "val" for s in val_subjects})
+
+    total_windows = 0
+    for subj in sorted(split_map):
+        split = split_map[subj]
+        try:
+            files = _load_eegbci_files(subj, runs, raw_dir)
+        except Exception as exc:
+            print(f"  [warn] subject {subj:03d} download failed: {exc}")
+            continue
+        for run_idx, edf_path in zip(runs, files):
+            try:
+                raw = _read_and_standardize_raw(edf_path)
+                sfreq = float(raw.info["sfreq"])
+                if sfreq < 159.0:
+                    continue
+                # MNE stores Volts; ShardWriter expects microvolts.
+                signal_uv = (raw.get_data() * 1e6).astype(np.float32, copy=False)
+                coords_xyz = _extract_coords_from_raw(raw)
+                written = writer.add_record(
+                    signal=signal_uv,
+                    channel_names=list(raw.ch_names),
+                    sfreq=sfreq,
+                    dataset_id="eegmmidb",
+                    subject_id=f"S{subj:03d}",
+                    session_id=f"R{run_idx:02d}",
+                    split=split,
+                    reference_type="unknown",
+                    coords=coords_xyz,
+                )
+                total_windows += int(written)
+            except Exception as exc:
+                print(f"  [warn] S{subj:03d} R{run_idx:02d} skipped: {exc}")
+
+    meta = writer.finalize()
+    verify_shard_corpus(corpus_dir)
+    print(f"[corpus] Finalized {total_windows} windows ({meta.get('counts', {})})")
+    return meta
+
+
+def load_probe_dataset(
+    *,
+    probe_subjects: Sequence[int],
+    raw_dir: Path,
+    runs: Sequence[int] = MI_LR_RUNS,
+    epoch_seconds: float = 4.0,
+    target_sfreq: float = 256.0,
+    patch_len: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
+    """Load held-out subject Left/Right fist Motor Imagery epochs for frozen probe."""
+    import mne
+
+    all_patches: List[torch.Tensor] = []
+    all_coords: List[torch.Tensor] = []
+    all_labels: List[int] = []
+    all_subjects: List[int] = []
+
+    epoch_samples = int(round(epoch_seconds * target_sfreq))
+    num_patches = epoch_samples // patch_len
+    centres = (
+        torch.arange(num_patches, dtype=torch.float32) * patch_len
+        + patch_len / 2.0
+        - epoch_samples / 2.0
+    ) / target_sfreq
+
+    for subj in probe_subjects:
+        try:
+            files = _load_eegbci_files(subj, runs, raw_dir)
+        except Exception as exc:
+            print(f"  [warn] probe subject {subj:03d} download failed: {exc}")
+            continue
+
+        for edf_path in files:
+            try:
+                raw = _read_and_standardize_raw(edf_path)
+                sfreq = float(raw.info["sfreq"])
+                if sfreq < 159.0:
+                    continue
+                events, event_id = mne.events_from_annotations(
+                    raw, event_id={"T1": 0, "T2": 1}, verbose=False
+                )
+                if len(events) == 0:
+                    continue
+                epochs = mne.Epochs(
+                    raw,
+                    events,
+                    event_id=event_id,
+                    tmin=0.0,
+                    tmax=epoch_seconds,
+                    baseline=None,
+                    preload=True,
+                    verbose=False,
+                )
+                data_uv = epochs.get_data() * 1e6  # (N, C, T_raw)
+                labels = epochs.events[:, -1]
+                coords_xyz = torch.from_numpy(_extract_coords_from_raw(raw))
+                ch_names = list(raw.ch_names)
+
+                for trial_idx in range(data_uv.shape[0]):
+                    rec = EEGRecord(
+                        signal=torch.from_numpy(data_uv[trial_idx]).float(),
+                        channel_names=ch_names,
+                        sfreq=sfreq,
+                        coords=coords_xyz,
+                        subject_id=subj,
+                        dataset_id=0,
+                    )
+                    rec = preprocess_record(
+                        rec,
+                        target_sfreq=target_sfreq,
+                        bandpass=(0.5, 45.0),
+                        notch=(50.0, 60.0),
+                        reference="average",
+                        normalization="robust",
+                        clamp=10.0,
+                        asinh=False,
+                    )
+                    sig = rec.signal
+                    if sig.shape[-1] < epoch_samples:
+                        sig = F.pad(sig, (0, epoch_samples - sig.shape[-1]))
+                    else:
+                        sig = sig[:, :epoch_samples]
+                    # (C, T_patches, patch_len) -> (T_patches, C, patch_len)
+                    patches = (
+                        sig.unfold(-1, patch_len, patch_len)
+                        .transpose(0, 1)
+                        .contiguous()
+                    )
+                    C = patches.shape[1]
+                    coords = rec.coords[None, :, :].expand(num_patches, C, 4).clone()
+                    coords[..., 3] = centres[:, None]
+
+                    all_patches.append(patches)
+                    all_coords.append(coords)
+                    all_labels.append(int(labels[trial_idx]))
+                    all_subjects.append(int(subj))
+            except Exception as exc:
+                print(f"  [warn] probe S{subj:03d} file skipped: {exc}")
+
+    if not all_patches:
+        raise RuntimeError("No probe epochs were loaded from EEGMMIDB")
+
+    patches_t = torch.stack(all_patches, dim=0)
+    coords_t = torch.stack(all_coords, dim=0)
+    valid_t = torch.ones(patches_t.shape[:3], dtype=torch.bool)
+    return (
+        patches_t,
+        coords_t,
+        valid_t,
+        np.asarray(all_labels, dtype=np.int64),
+        np.asarray(all_subjects, dtype=np.int64),
+    )
+
+
+@torch.no_grad()
+def extract_frozen_features(
+    trunk: nn.Module,
+    patches: torch.Tensor,
+    coords: torch.Tensor,
+    valid: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 32,
+) -> np.ndarray:
+    """Mean-pool final-layer trunk representations across valid (T, C) tokens."""
+    trunk = trunk.to(device).eval()
+    feats: List[np.ndarray] = []
+    n = patches.shape[0]
+    for start in range(0, n, batch_size):
+        p = patches[start : start + batch_size].to(device)
+        c = coords[start : start + batch_size].to(device)
+        v = valid[start : start + batch_size].to(device)
+        states = trunk(p, coords=c, mask=None, valid=v)
+        last = states[-1].float()  # (B, T*C, H)
+        vf = v.reshape(last.shape[0], -1, 1).float()
+        pooled = (last * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
+        feats.append(pooled.cpu().numpy())
+    return np.concatenate(feats, axis=0)
+
+
+def _fit_predict_linear_probe(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_test: np.ndarray,
+    seed: int = 0,
+) -> np.ndarray:
+    """Standardized L2 logistic regression (sklearn if installed, else PyTorch)."""
+    mean = X_train.mean(axis=0, keepdims=True)
+    std = X_train.std(axis=0, keepdims=True)
+    std = np.where(std < 1e-6, 1.0, std)
+    X_tr = (X_train - mean) / std
+    X_te = (X_test - mean) / std
+
+    try:
+        from sklearn.linear_model import LogisticRegression
+
+        clf = LogisticRegression(C=1.0, max_iter=1000, random_state=seed)
+        clf.fit(X_tr, y_train)
+        return clf.predict(X_te)
+    except ImportError:
+        pass
+
+    torch.manual_seed(seed)
+    x_tr_t = torch.from_numpy(X_tr).float()
+    y_tr_t = torch.from_numpy(y_train).long()
+    x_te_t = torch.from_numpy(X_te).float()
+    num_classes = int(y_train.max()) + 1
+    head = nn.Linear(X_tr.shape[1], num_classes)
+    opt = torch.optim.LBFGS(head.parameters(), lr=1.0, max_iter=100)
+
+    def closure():
+        opt.zero_grad()
+        logits = head(x_tr_t)
+        loss = F.cross_entropy(logits, y_tr_t) + 0.5e-3 * head.weight.pow(2).sum()
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    with torch.no_grad():
+        return head(x_te_t).argmax(dim=-1).numpy()
+
+
+def evaluate_subject_grouped_probe(
+    features: np.ndarray,
+    labels: np.ndarray,
+    subjects: np.ndarray,
+    n_folds: int = 5,
+    seed: int = 42,
+) -> Dict[str, float]:
+    """Strict subject-grouped K-fold CV on held-out probe subjects."""
+    unique_subjs = sorted(set(subjects.tolist()))
+    k = min(int(n_folds), len(unique_subjs))
+    if k < 2:
+        raise ValueError("Need at least 2 held-out probe subjects for grouped CV")
+
+    rng = np.random.default_rng(seed)
+    shuffled = rng.permutation(unique_subjs)
+    folds = np.array_split(shuffled, k)
+
+    ba_scores: List[float] = []
+    nba_scores: List[float] = []
+    for fold_idx in range(k):
+        test_subjs = set(folds[fold_idx].tolist())
+        test_mask = np.isin(subjects, list(test_subjs))
+        train_mask = ~test_mask
+        y_pred = _fit_predict_linear_probe(
+            features[train_mask], labels[train_mask], features[test_mask], seed=seed + fold_idx
+        )
+        y_true = labels[test_mask]
+        nba = normalized_balanced_accuracy(y_true, y_pred, num_classes=2)
+        ba = 0.5 + 0.5 * nba
+        ba_scores.append(ba)
+        nba_scores.append(nba)
+
+    return {
+        "balanced_accuracy_mean": float(np.mean(ba_scores)),
+        "balanced_accuracy_std": float(np.std(ba_scores)),
+        "normalized_ba_mean": float(np.mean(nba_scores)),
+        "normalized_ba_std": float(np.std(nba_scores)),
+        "num_folds": k,
+        "num_trials": int(len(labels)),
+        "num_subjects": len(unique_subjs),
+    }
+
+
+def _resolve_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
+    lines = [
+        "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos | Probe BA (%) | Norm BA (%) | Delta Norm BA vs A0 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    a0_nba = next(
+        (r["probe"]["normalized_ba_mean"] for r in rows if r["arm"] == "A0_random_init"),
+        0.0,
+    )
+    for row in rows:
+        p = row["probe"]
+        t = row.get("train_metrics", {})
+        delta = (p["normalized_ba_mean"] - a0_nba) * 100.0
+        eff_rank = f"{t['repr_eff_rank']:.1f}" if "repr_eff_rank" in t else "-"
+        std_min = f"{t['repr_std_min']:.3f}" if "repr_std_min" in t else "-"
+        cos = f"{t['online_target_cos']:.3f}" if "online_target_cos" in t else "-"
+        lines.append(
+            f"| {row['arm']} "
+            f"| {row['budget']['encoder_params']:,} "
+            f"| {eff_rank} "
+            f"| {std_min} "
+            f"| {cos} "
+            f"| {p['balanced_accuracy_mean'] * 100.0:.2f} ± {p['balanced_accuracy_std'] * 100.0:.2f} "
+            f"| {p['normalized_ba_mean'] * 100.0:.2f} ± {p['normalized_ba_std'] * 100.0:.2f} "
+            f"| {delta:+.2f} |"
+        )
+    return "\n".join(lines)
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--config",
+        default="conf/eeg_tiny_ablation.yaml",
+        help="Base Tiny pretraining YAML",
+    )
+    parser.add_argument(
+        "--work-dir",
+        default="logs/eegmmidb_tiny_ablation",
+        help="Working directory for raw cache, 15 s corpus, checkpoints, and reports",
+    )
+    parser.add_argument(
+        "--num-subjects",
+        type=int,
+        default=30,
+        help="Total EEGMMIDB subjects to fetch (default: 30; max clean: 105)",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Override trainer.max_steps (default: from config YAML)",
+    )
+    parser.add_argument(
+        "--arms",
+        nargs="+",
+        default=[
+            "A0_random_init",
+            "A1_vicreg",
+            "A2_tc_sigreg",
+            "A3_tc_sigreg_denoising",
+        ],
+        choices=list(ABLATION_ARMS.keys()),
+        help="Ablation arms to run",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--rebuild-corpus",
+        action="store_true",
+        help="Force rebuilding the 15 s shard corpus even if meta.json exists",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    base_cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if args.max_steps is not None:
+        max_steps = int(args.max_steps)
+        base_cfg["trainer"]["max_steps"] = max_steps
+        base_cfg["scheduler"]["decay_steps"] = max_steps
+        base_cfg["scheduler"]["warmup_steps"] = min(
+            int(base_cfg["scheduler"].get("warmup_steps", 200)),
+            max(10, max_steps // 10),
+        )
+        base_cfg["trainer"]["save_steps"] = max_steps
+        base_cfg["trainer"]["log_interval"] = min(
+            int(base_cfg["trainer"].get("log_interval", 10)),
+            max(1, max_steps // 5),
+        )
+    base_cfg["trainer"]["seed"] = int(args.seed)
+
+    work_dir = Path(args.work_dir)
+    raw_dir = work_dir / "mne_raw"
+    corpus_dir = work_dir / "corpus_15s"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    base_cfg["data"]["corpus_dir"] = str(corpus_dir)
+
+    train_subjs, val_subjs, probe_subjs = _select_subjects(args.num_subjects, args.seed)
+    print(
+        f"[split] seed={args.seed} | pretrain_train={len(train_subjs)} "
+        f"| pretrain_val={len(val_subjs)} | heldout_probe={len(probe_subjs)}"
+    )
+
+    build_eegmmidb_corpus(
+        corpus_dir=corpus_dir,
+        raw_dir=raw_dir,
+        train_subjects=train_subjs,
+        val_subjects=val_subjs,
+        runs=ALL_RUNS,
+        window_seconds=15.0,
+        target_sfreq=256.0,
+        rebuild=args.rebuild_corpus,
+    )
+
+    patch_len = int(base_cfg["model"]["patch_len"])
+    print(f"[probe] Loading held-out Left/Right MI epochs (runs={list(MI_LR_RUNS)})...")
+    p_patches, p_coords, p_valid, p_labels, p_subjects = load_probe_dataset(
+        probe_subjects=probe_subjs,
+        raw_dir=raw_dir,
+        runs=MI_LR_RUNS,
+        epoch_seconds=4.0,
+        target_sfreq=256.0,
+        patch_len=patch_len,
+    )
+    print(
+        f"[probe] Loaded {len(p_labels)} trials across {len(set(p_subjects.tolist()))} "
+        f"held-out subjects (shape={tuple(p_patches.shape)})"
+    )
+
+    device = _resolve_device()
+    results: List[Dict[str, Any]] = []
+
+    for arm_name in args.arms:
+        arm_spec = ABLATION_ARMS[arm_name]
+        arm_cfg = copy.deepcopy(base_cfg)
+        arm_cfg["objective"].update(arm_spec["objective"])
+        arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / arm_name)
+
+        print(f"\n=== Running {arm_name} ===")
+        train_metrics: Dict[str, float] = {}
+        if not arm_spec["train"]:
+            m_cfg = dict(arm_cfg["model"])
+            m_type = str(m_cfg.pop("model_type", "neobert")).lower()
+            base_model = (
+                LUNAEGNeoBERT(EEGModelConfig(**m_cfg))
+                if m_type == "luna"
+                else EEGNeoBERT(EEGModelConfig(**m_cfg))
+            )
+            trunk = make_random_init_reference(base_model, seed=args.seed)
+        else:
+            print(
+                f"[train] {arm_name}: device={device}, max_steps={arm_cfg['trainer']['max_steps']}",
+                flush=True,
+            )
+            trainer = run_pretraining(arm_cfg)
+            trunk = trainer.accelerator.unwrap_model(trainer.objective).trunk
+            diag = getattr(trainer, "last_diagnostics", None)
+            if isinstance(diag, dict):
+                for key in ("repr_eff_rank", "repr_std_min", "online_target_cos"):
+                    if key in diag and math.isfinite(float(diag[key])):
+                        train_metrics[key] = float(diag[key])
+            del trainer
+            gc.collect()
+            if device.type == "mps":
+                torch.mps.empty_cache()
+            elif device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        budget = count_parameter_budget(trunk)
+        feats = extract_frozen_features(
+            trunk, p_patches, p_coords, p_valid, device=device, batch_size=32
+        )
+        probe_res = evaluate_subject_grouped_probe(
+            feats, p_labels, p_subjects, n_folds=5, seed=args.seed
+        )
+        results.append(
+            {
+                "arm": arm_name,
+                "budget": budget,
+                "train_metrics": train_metrics,
+                "probe": probe_res,
+            }
+        )
+        print(
+            f"[{arm_name}] encoder_params={budget['encoder_params']:,} | "
+            f"probe BA={probe_res['balanced_accuracy_mean'] * 100:.2f}% | "
+            f"norm BA={probe_res['normalized_ba_mean'] * 100:.2f}%"
+        )
+
+    md_table = _format_markdown_table(results)
+    print("\n" + md_table + "\n")
+
+    summary_payload = {
+        "seed": args.seed,
+        "num_subjects": args.num_subjects,
+        "train_subjects": train_subjs,
+        "val_subjects": val_subjs,
+        "probe_subjects": probe_subjs,
+        "results": results,
+    }
+    (work_dir / "ablation_summary.json").write_text(
+        json.dumps(summary_payload, indent=2), encoding="utf-8"
+    )
+    (work_dir / "ablation_summary.md").write_text(md_table + "\n", encoding="utf-8")
+    print(f"[done] Saved reports to {work_dir / 'ablation_summary.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

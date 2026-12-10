@@ -1,0 +1,129 @@
+# Tiny EEG-NeoBERT 15 s + 0.5 s patch baseline for fast VICReg vs.
+# Temporally Centered SIGReg + Denoising-JEPA ablations on PhysioNet EEGMMIDB.
+#
+# Run end-to-end (auto-download + shard + A0..A3 train & frozen probe):
+#   .venv/bin/python scripts/run_eegmmidb_ablation.py --config conf/eeg_tiny_ablation.yaml
+
+model:
+  model_type: neobert
+  hidden_size: 192
+  num_hidden_layers: 6
+  num_attention_heads: 6
+  intermediate_size: 768
+
+  # 0.5 s patch @ 256 Hz -> 30 time tokens per 15 s window.
+  patch_len: 128
+  stem_type: linear
+  patch_norm: false
+
+  # Wavelength span >= 2 x 15 s prevents end-to-end RoPE phase wrap.
+  rope_min_wavelength: 0.25
+  rope_max_wavelength: 32.0
+
+  dropout: 0.0
+  qk_norm: true
+  layer_scale_init: 0.1
+  fix_init_weight: true
+  drop_path_rate: 0.0
+
+  layer_types: [t, s, t, f, t, s]
+
+  use_spd: false
+  use_legendre: false
+  use_query_unification: false
+  num_register_tokens: 0
+
+objective:
+  depths: [2, 4, 6]
+  predictor_size: 128
+
+  jepa_weight: 1.0
+  vicreg_weight: 0.05
+  sigreg_weight: 0.0
+  sigreg_temporally_centered: true
+  jepa_loss_type: smooth_l1
+
+  momentum: 0.996
+  final_momentum: 0.9995
+  momentum_schedule: cosine
+
+  online_noise_sd: 0.0
+  online_offset_sd: 0.0
+
+  use_cfm: false
+  use_decoder: false
+  use_dict: false
+  dict_weight: 0.0
+  use_contrastive: false
+  use_subject: false
+  use_quantile: false
+  use_fft: false
+  summary_weight: 0.0
+  visible_weight: 0.0
+
+masking:
+  span_choices: [1, 2, 4]
+  span_prob: 0.5
+  channel_prob: 0.3
+  bilateral_prob: 0.1
+  spatial_prob: 0.1
+  spatial_radius: 0.06
+  context_channels: 0
+
+schedule:
+  start_ratio: 0.5
+  end_ratio: 0.5
+  start_channel_ratio: 0.4
+  end_channel_ratio: 0.4
+
+optimizer:
+  lr: 0.0005
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.05
+
+scheduler:
+  decay: cosine
+  warmup_steps: 200
+  decay_steps: 2000
+  final_ratio: 0.1
+
+trainer:
+  max_steps: 2000
+  gradient_accumulation_steps: 4
+  grad_clip: 1.0
+  mixed_precision: "no"
+  log_interval: 10
+  verbose: true
+  eval_interval: 500
+  eval_max_batches: 25
+  save_steps: 2000
+  max_checkpoints: 1
+  seed: 42
+  output_dir: logs/eeg_tiny_ablation
+
+data:
+  corpus_dir: data/eegmmidb_15s_corpus
+  patch_samples: 128
+  patch_stride: 128
+  normalization: robust
+  clamp: 10.0
+  asinh: false
+  bucket_batch_sizes:
+    0: 8
+    1: 4
+    2: 4
+    3: 2
+  val_batch_size: 8
+  max_hours_per_subject: 2.0
+  dataset_alpha: 0.6
+  subject_alpha: 0.6
+  drop_last: true
+  num_workers: 0
+  prefetch_factor: 2
+  verify_manifest: true
+  augment:
+    coord_jitter_std: 0.002
+    channel_dropout: 0.1
+    scale_jitter: 0.1
+    sign_flip_prob: 0.0

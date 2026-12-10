@@ -31,9 +31,14 @@ __all__ = [
     "CFMHead",
     "ProjectionHead",
     "Pooler",
+    "StimulusHead",
     "SubjectAdversary",
     "LinearProbe",
     "vicreg_loss",
+    "sigreg_loss",
+    "DiCTTransform",
+    "dict_loss",
+    "stimulus_loss",
     "make_patch_window",
     "weighted_reconstruction_loss",
     "pinball_loss",
@@ -272,12 +277,20 @@ class CFMHead(nn.Module):
         flow_time_dim: int = 16,
         flow_hidden: int = 512,
         coord_scales: Sequence[float] = (0.09, 0.09, 0.09, 1.0),
+        min_wavelength: float = 0.125,
+        max_wavelength: float = 8.0,
     ):
         super().__init__()
         if flow_time_dim % 2 != 0:
             raise ValueError("flow_time_dim must be even")
         self.patch_len = patch_len
-        self.coord_features = FourierFeatures(coord_dim, 4, coord_scales)
+        self.coord_features = FourierFeatures(
+            coord_dim,
+            4,
+            coord_scales,
+            min_wavelength=min_wavelength,
+            max_wavelength=max_wavelength,
+        )
         self.flow_features = FourierFeatures(flow_time_dim, 1, (1.0,))
         self.norm = nn.LayerNorm(hidden_size)
         self.cond_proj = nn.Linear(
@@ -396,6 +409,81 @@ class Pooler(nn.Module):
         return self.activation(self.dense(pooled))
 
 
+class StimulusHead(nn.Module):
+    """Predict frozen stimulus-embedding features from the pooled brain latent.
+
+    The targets are produced offline by frozen extractors (text, speech, image,
+    video encoders) and cached next to the corpus, so this head never sees the
+    stimulus itself and adds no new data requirement to the trunk.  Predicting
+    them alongside masked reconstruction is what ties a brain latent to
+    semantics instead of to waveform statistics alone.
+
+    The output width is the extractor feature width concatenated across
+    modalities, so it is deliberately *not* ``hidden_size``; it is the only head
+    here whose parameter count scales with an external model's embedding size.
+
+    ``loss_type="cosine"`` is the default because extractor feature scales differ
+    by orders of magnitude across modalities; cosine removes that scale and only
+    asks for the right direction.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int = 448,
+        stimulus_dim: int = 5120,
+        intermediate_size: Optional[int] = None,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        if hidden_size < 1:
+            raise ValueError("hidden_size must be >= 1")
+        if stimulus_dim < 1:
+            raise ValueError("stimulus_dim must be >= 1")
+        intermediate = (
+            hidden_size if intermediate_size is None else int(intermediate_size)
+        )
+        if intermediate < 1:
+            raise ValueError("intermediate_size must be >= 1")
+        self.hidden_size = int(hidden_size)
+        self.stimulus_dim = int(stimulus_dim)
+        self.norm = nn.LayerNorm(hidden_size)
+        self.mlp = nn.Sequential(
+            nn.Linear(hidden_size, intermediate),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(intermediate, self.stimulus_dim),
+        )
+
+    def forward(self, pooled: torch.Tensor) -> torch.Tensor:
+        if pooled.dim() != 2:
+            raise ValueError("pooled must be (batch, hidden)")
+        if pooled.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"pooled width {pooled.shape[-1]} does not match {self.hidden_size}"
+            )
+        return self.mlp(self.norm(pooled))
+
+
+def stimulus_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    loss_type: str = "cosine",
+) -> torch.Tensor:
+    """Align a predicted stimulus embedding with a frozen extractor target."""
+    if prediction.shape != target.shape:
+        raise ValueError(
+            f"prediction {tuple(prediction.shape)} and target "
+            f"{tuple(target.shape)} must have the same shape"
+        )
+    if loss_type == "cosine":
+        return 1.0 - F.cosine_similarity(
+            prediction.float(), target.float(), dim=-1
+        ).mean()
+    if loss_type == "smooth_l1":
+        return F.smooth_l1_loss(prediction.float(), target.float())
+    raise ValueError("loss_type must be 'cosine' or 'smooth_l1'")
+
+
 class SubjectAdversary(nn.Module):
     """GRL subject/dataset classifier used as an invariance regulariser."""
 
@@ -454,13 +542,18 @@ def vicreg_loss(
         return {"loss": zero, "var": zero, "cov": zero}
 
     centered = x - x.mean(dim=0, keepdim=True)
-    std = torch.sqrt(centered.var(dim=0, unbiased=False) + eps)
+    # ``centered`` is already zero-mean; computing the second moment directly
+    # avoids a redundant mean pass and bypasses PyTorch 2.5 MPS ``.var()``
+    # reduction NaNs on variable-length masked token batches.
+    var = centered.pow(2).mean(dim=0).clamp_min(0.0)
+    std = torch.sqrt(var + eps)
     var_loss = F.relu(1.0 - std).mean()
 
-    cov = centered.t() @ centered / (x.shape[0] - 1)
-    cov = cov.clone()
-    cov.diagonal().zero_()
-    cov_loss = cov.pow(2).sum() / x.shape[1]
+    cov = (centered.t() @ centered) / (x.shape[0] - 1)
+    # Out-of-place diagonal masking avoids MPS in-place strided view bugs.
+    diag_mask = torch.eye(x.shape[1], device=x.device, dtype=torch.bool)
+    cov_off = cov.masked_fill(diag_mask, 0.0)
+    cov_loss = cov_off.pow(2).sum() / x.shape[1]
 
     return {
         "loss": var_coeff * var_loss + cov_coeff * cov_loss,
@@ -614,3 +707,156 @@ class FFTMagnitudeHead(nn.Module):
         self, hidden: torch.Tensor, mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         return self.decoder(self.norm(_select_tokens(hidden, mask)))
+
+
+def sigreg_loss(
+    features: torch.Tensor,
+    valid: Optional[torch.Tensor] = None,
+    temporally_centered: bool = True,
+    num_slices: int = 64,
+    num_knots: int = 17,
+    t_max: float = 3.0,
+    bandwidth: float = 1.0,
+) -> torch.Tensor:
+    """Sketched Isotropic Gaussian Regularizer (LeJEPA / LeWM Epps-Pulley test).
+
+    Projects batch representations onto ``num_slices`` random unit 1D directions
+    and matches each 1D empirical characteristic function to ``N(0, 1)`` via
+    Gaussian-weighted quadrature.  Always evaluated in fp32.
+
+    When ``temporally_centered=True`` and ``features`` has a time axis
+    (``(B, T, D)`` or ``(B, T, C, D)``), subtracts the valid per-series
+    temporal mean along ``dim=1`` before flattening (Temporally Centered
+    SIGReg), preventing multi-domain/multi-subject cluster compression while
+    preserving full-rank anti-collapse.
+    """
+    if num_slices < 1:
+        raise ValueError("num_slices must be >= 1")
+    if num_knots < 2:
+        raise ValueError("num_knots must be >= 2")
+    if t_max <= 0.0 or bandwidth <= 0.0:
+        raise ValueError("t_max and bandwidth must be positive")
+
+    x = features.float()
+    mask = None
+    if valid is not None:
+        mask = valid.to(device=x.device, dtype=torch.bool)
+        if mask.shape != x.shape[:-1]:
+            mask = mask.reshape(x.shape[:-1])
+
+    if temporally_centered and x.dim() >= 3 and x.shape[1] > 1:
+        if mask is None:
+            mean_t = x.mean(dim=1, keepdim=True)
+        else:
+            w = mask.unsqueeze(-1).to(x.dtype)
+            mean_t = (x * w).sum(dim=1, keepdim=True) / w.sum(
+                dim=1, keepdim=True
+            ).clamp_min(1.0)
+        x = x - mean_t
+
+    if mask is not None:
+        x = x[mask]
+    else:
+        x = x.reshape(-1, x.shape[-1])
+
+    if x.shape[0] < 2:
+        return x.sum() * 0.0
+
+    dim = x.shape[-1]
+    directions = torch.randn(dim, num_slices, device=x.device, dtype=torch.float32)
+    directions = F.normalize(directions, dim=0)
+    proj = x @ directions  # (N, M)
+
+    knots = torch.linspace(0.0, float(t_max), int(num_knots), device=x.device)
+    target_cf = torch.exp(-0.5 * knots.pow(2))
+    weights = torch.exp(-0.5 * (knots / float(bandwidth)).pow(2))
+    trap = torch.ones_like(knots)
+    trap[0] = 0.5
+    trap[-1] = 0.5
+    dt = float(t_max) / float(num_knots - 1)
+    quad = weights * trap * dt
+
+    angles = proj.unsqueeze(-1) * knots.view(1, 1, -1)
+    emp_real = angles.cos().mean(dim=0)
+    emp_imag = angles.sin().mean(dim=0)
+    diff_sq = (emp_real - target_cf.view(1, -1)).pow(2) + emp_imag.pow(2)
+    return (diff_sq * quad.view(1, -1)).sum(dim=-1).mean()
+
+
+class DiCTTransform(nn.Module):
+    """Parameter-free Dictionary-based Convolution Transformation (EEG-X).
+
+    Projects 1D patches ``(..., L)`` into a structured multi-dilation feature
+    space using fixed random zero-mean unit-norm convolutional kernels.  Within
+    each group and time step, kernels compete and the strongest response wins,
+    giving a reconstruction space robust to small phase shifts and amplitude
+    jitter without adding learnable parameters.
+    """
+
+    def __init__(
+        self,
+        num_groups: int = 8,
+        kernels_per_group: int = 8,
+        kernel_size: int = 9,
+        dilations: Sequence[int] = (1, 2, 4),
+        seed: int = 0,
+    ):
+        super().__init__()
+        if num_groups < 1 or kernels_per_group < 1:
+            raise ValueError("num_groups and kernels_per_group must be >= 1")
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be a positive odd integer")
+        dilations = tuple(int(d) for d in dilations)
+        if not dilations or any(d < 1 for d in dilations):
+            raise ValueError("dilations must be positive integers")
+
+        self.num_groups = int(num_groups)
+        self.kernels_per_group = int(kernels_per_group)
+        self.kernel_size = int(kernel_size)
+        self.dilations = dilations
+
+        gen = torch.Generator().manual_seed(int(seed))
+        for idx, _ in enumerate(dilations):
+            weight = torch.randn(
+                self.num_groups * self.kernels_per_group,
+                1,
+                self.kernel_size,
+                generator=gen,
+                dtype=torch.float32,
+            )
+            weight = weight - weight.mean(dim=-1, keepdim=True)
+            weight = weight / weight.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            self.register_buffer(f"kernels_{idx}", weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape[:-1]
+        length = x.shape[-1]
+        flat = x.float().reshape(-1, 1, length)
+        feats = []
+        for idx, dilation in enumerate(self.dilations):
+            weight = getattr(self, f"kernels_{idx}").to(
+                device=flat.device, dtype=torch.float32
+            )
+            pad = dilation * (self.kernel_size - 1) // 2
+            resp = F.conv1d(flat, weight, padding=pad, dilation=dilation)
+            resp = resp.reshape(
+                flat.shape[0], self.num_groups, self.kernels_per_group, length
+            )
+            winners = resp.max(dim=2).values
+            feats.append(winners)
+        out = torch.cat(feats, dim=1)
+        return out.reshape(*orig_shape, out.shape[1], length)
+
+
+def dict_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    transform: DiCTTransform,
+) -> torch.Tensor:
+    """MSE reconstruction loss in the fixed DiCT feature space."""
+    if prediction.shape != target.shape:
+        raise ValueError("prediction and target must have the same shape")
+    pred_feat = transform(prediction.float())
+    with torch.no_grad():
+        target_feat = transform(target.float())
+    return F.mse_loss(pred_feat, target_feat)

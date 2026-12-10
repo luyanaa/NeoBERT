@@ -169,6 +169,7 @@ cython_debug/
 #.idea/
 
 # Log folder
+log/
 logs/
 
 # Tracker

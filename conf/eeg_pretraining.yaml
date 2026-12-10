@@ -5,9 +5,15 @@ model:
   num_attention_heads: 7
   intermediate_size: 1792
 
-  patch_len: 32
+  # 0.5 s patch @ 256 Hz (Δf ≈ 2 Hz within token; 30 time tokens per 15 s window).
+  patch_len: 128
   stem_type: linear
   patch_norm: false
+
+  # Time RoPE wavelength span for 15 s windows (t in [-7.5, +7.5] s):
+  # max_wavelength = 32.0 s (> 2x window length) prevents end-to-end phase wrap.
+  rope_min_wavelength: 0.25
+  rope_max_wavelength: 32.0
 
   dropout: 0.0
   qk_norm: true
@@ -28,14 +34,22 @@ objective:
 
   jepa_weight: 1.0
   vicreg_weight: 0.05
+  sigreg_weight: 0.0
+  sigreg_temporally_centered: true
   jepa_loss_type: smooth_l1
 
   momentum: 0.996
   final_momentum: 0.9999
   momentum_schedule: cosine
 
+  # Asymmetric Denoising-JEPA online corruption (opt-in ablation).
+  online_noise_sd: 0.0
+  online_offset_sd: 0.0
+
   use_cfm: false
   use_decoder: false
+  use_dict: false
+  dict_weight: 0.0
   use_contrastive: false
   use_subject: false
   use_quantile: false
@@ -45,7 +59,8 @@ objective:
   visible_weight: 0.0
 
 masking:
-  span_choices: [2, 4, 8]
+  # [1, 2, 4] patches at 0.5 s/patch = [0.5 s, 1.0 s, 2.0 s] masked spans.
+  span_choices: [1, 2, 4]
   span_prob: 0.5
   channel_prob: 0.3
   bilateral_prob: 0.1
@@ -85,8 +100,8 @@ trainer:
 
 data:
   corpus_dir: data/eeg_corpus_v1
-  patch_samples: 32
-  patch_stride: 32
+  patch_samples: 128
+  patch_stride: 128
   normalization: robust
   clamp: 10.0
   asinh: false
@@ -96,8 +111,10 @@ data:
     2: 8
     3: 4
   val_batch_size: 8
-  max_windows_per_subject: 1440
+  # Geometry-independent per-subject budget (2 h = 480 windows @ 15 s).
+  max_hours_per_subject: 2.0
   dataset_alpha: 0.6
+  subject_alpha: 0.6
   drop_last: true
   num_workers: 4
   prefetch_factor: 2

@@ -62,6 +62,7 @@ class EEGTrainer:
         autocast_dtype: Optional[torch.dtype] = None,
         eval_interval: int = 0,
         eval_max_batches: int = 50,
+        verbose: bool = False,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -105,6 +106,7 @@ class EEGTrainer:
         self.save_steps = int(save_steps)
         self.eval_interval = int(eval_interval)
         self.eval_max_batches = int(eval_max_batches)
+        self.verbose = bool(verbose)
         self.resume = bool(resume)
         self.subject_alpha = float(subject_alpha)
         self.subject_warmup_steps = int(subject_warmup_steps)
@@ -143,6 +145,9 @@ class EEGTrainer:
             patches2 = batch.patches2
             coords2 = batch.coords2
             subject_ids = batch.subject_ids
+            stimulus = batch.stimulus
+            stimulus_valid = batch.stimulus_valid
+            target_patches = batch.target_patches
         elif isinstance(batch, Mapping):
             patches = batch["patches"]
             coords = batch["coords"]
@@ -151,12 +156,20 @@ class EEGTrainer:
             patches2 = batch.get("patches2")
             coords2 = batch.get("coords2")
             subject_ids = batch.get("subject_ids")
+            stimulus = batch.get("stimulus")
+            stimulus_valid = batch.get("stimulus_valid")
+            target_patches = batch.get("target_patches")
         else:
             raise TypeError("batches must be EEGBatch objects or mappings")
 
         device = self.accelerator.device
-        patches = patches.to(device, non_blocking=True)
-        coords = coords.to(device, non_blocking=True)
+        # Async host->device copies are only safe with pinned CUDA memory.
+        # On MPS with unpinned CPU tensors, ``non_blocking=True`` lets Python
+        # free/reuse the CPU buffer before Metal finishes the transfer,
+        # corrupting ``coords``/``patches`` with NaN/garbage bytes.
+        non_blocking = device.type == "cuda"
+        patches = patches.to(device, non_blocking=non_blocking)
+        coords = coords.to(device, non_blocking=non_blocking)
         if patches.dim() != 4:
             raise ValueError("patches must be (B, T_w, C, patch)")
         batch_size, times, channels, _ = patches.shape
@@ -168,19 +181,24 @@ class EEGTrainer:
                 batch_size, times, channels, dtype=torch.bool, device=device
             )
         else:
-            valid = valid.to(device, non_blocking=True)
+            valid = valid.to(device, non_blocking=non_blocking)
             if valid.shape == (batch_size, times * channels):
                 valid = valid.reshape(batch_size, times, channels)
             elif tuple(valid.shape) != (batch_size, times, channels):
                 raise ValueError("valid must be (B, T_w, C) or (B, T_w * C)")
 
-
         if patches2 is not None:
-            patches2 = patches2.to(device, non_blocking=True)
+            patches2 = patches2.to(device, non_blocking=non_blocking)
         if coords2 is not None:
-            coords2 = coords2.to(device, non_blocking=True)
+            coords2 = coords2.to(device, non_blocking=non_blocking)
         if subject_ids is not None:
-            subject_ids = subject_ids.to(device, non_blocking=True)
+            subject_ids = subject_ids.to(device, non_blocking=non_blocking)
+        if stimulus is not None:
+            stimulus = stimulus.to(device, non_blocking=non_blocking)
+        if stimulus_valid is not None:
+            stimulus_valid = stimulus_valid.to(device, non_blocking=non_blocking)
+        if target_patches is not None:
+            target_patches = target_patches.to(device, non_blocking=non_blocking)
 
         return EEGBatch(
             patches=patches,
@@ -191,6 +209,9 @@ class EEGTrainer:
             patches2=patches2,
             coords2=coords2,
             subject_ids=subject_ids,
+            stimulus=stimulus,
+            stimulus_valid=stimulus_valid,
+            target_patches=target_patches,
         )
 
     def _subject_alpha_at_step(self) -> float:
@@ -210,17 +231,18 @@ class EEGTrainer:
                 base * self.head_lr_scale
             )
 
-    def _clip_gradients(self) -> None:
+    def _clip_gradients(self) -> Optional[torch.Tensor]:
         if self.grad_clip <= 0:
-            return
+            return None
         # DeepSpeed performs gradient clipping inside the engine according to
         # ``gradient_clipping`` in the DeepSpeed JSON config.
         if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
-            return
+            return None
         unwrapped = self.accelerator.unwrap_model(self.objective)
         parameters = [p for p in unwrapped.parameters() if p.requires_grad]
         if parameters:
-            self.accelerator.clip_grad_norm_(parameters, self.grad_clip)
+            return self.accelerator.clip_grad_norm_(parameters, self.grad_clip)
+        return None
 
     def _deepspeed_fp32_params(self, module) -> Optional[list]:
         try:
@@ -260,12 +282,15 @@ class EEGTrainer:
             "loss",
             "jepa_loss",
             "vicreg_loss",
+            "sigreg_loss",
             "visible_loss",
             "cfm_loss",
             "mae_loss",
+            "dict_loss",
             "quantile_loss",
             "fft_loss",
             "summary_loss",
+            "stimulus_loss",
             "contrastive_loss",
             "subject_loss",
         )
@@ -313,6 +338,15 @@ class EEGTrainer:
         self._interval_tokens = 0
         self._interval_start = now
         self.accelerator.log(payload, step=self.global_step)
+        if self.verbose and self.accelerator.is_main_process:
+            print(
+                f"[step {self.global_step}/{self.max_steps}] "
+                f"loss={payload['loss']:.4f} jepa={payload['jepa_loss']:.4f} "
+                f"vicreg={payload['vicreg_loss']:.4f} sigreg={payload['sigreg_loss']:.4f} "
+                f"eff_rank={payload['repr_eff_rank']:.1f} std_min={payload['repr_std_min']:.3f} "
+                f"tok/s={payload['tokens_per_sec']:.0f}",
+                flush=True,
+            )
 
     def evaluate(
         self, val_dataloader, max_batches: Optional[int] = None
@@ -577,12 +611,17 @@ class EEGTrainer:
                 )
 
                 with self.accelerator.accumulate(self.objective):
+                    need_diag = (
+                        self.accelerator.sync_gradients
+                        and (self.global_step + 1) % self.log_interval == 0
+                    )
                     if self.autocast_dtype is None:
                         out = self.objective(
                             batch,
                             step=self.global_step,
                             total_steps=self.max_steps,
                             subject_alpha=self._subject_alpha_at_step(),
+                            compute_diagnostics=need_diag,
                         )
                     else:
                         with torch.autocast(
@@ -594,26 +633,82 @@ class EEGTrainer:
                                 step=self.global_step,
                                 total_steps=self.max_steps,
                                 subject_alpha=self._subject_alpha_at_step(),
+                                compute_diagnostics=need_diag,
                             )
                     self.last_loss = out["loss"].detach()
-                    self.accelerator.backward(out["loss"])
+                    if bool(torch.isfinite(self.last_loss)):
+                        self.accelerator.backward(out["loss"])
+                    elif self.verbose and self.accelerator.is_main_process:
+                        print(
+                            f"[warn] step {self.global_step} micro {self.micro_step}: "
+                            f"non-finite forward loss "
+                            f"(loss={float(self.last_loss):.4g}, "
+                            f"jepa={float(out['jepa_loss'].detach()):.4g}, "
+                            f"vicreg={float(out['vicreg_loss'].detach()):.4g}, "
+                            f"sigreg={float(out['sigreg_loss'].detach()):.4g}, "
+                            f"n_mask={int(out['mask'].sum().item())})",
+                            flush=True,
+                        )
                     synced = self.accelerator.sync_gradients
                     step_skipped = False
                     if synced:
-                        self._clip_gradients()
-                        self.optimizer.step()
-                        step_skipped = bool(
-                            getattr(
-                                self.accelerator,
-                                "optimizer_step_was_skipped",
-                                False,
+                        grad_norm = self._clip_gradients()
+                        nonfinite = (
+                            not bool(torch.isfinite(self.last_loss))
+                            or (
+                                grad_norm is not None
+                                and not bool(torch.isfinite(grad_norm))
                             )
                         )
-                        if not step_skipped:
-                            self.scheduler.step()
-                            self._apply_head_lr()
-                            self.global_step += 1
-                            self.last_momentum = self._update_ema()
+                        if self.accelerator.num_processes > 1:
+                            nf_flag = torch.tensor(
+                                1.0 if nonfinite else 0.0,
+                                device=self.accelerator.device,
+                            )
+                            nonfinite = (
+                                float(
+                                    self.accelerator.reduce(
+                                        nf_flag, reduction="sum"
+                                    )
+                                )
+                                > 0.0
+                            )
+                        if nonfinite:
+                            step_skipped = True
+                            if self.verbose and self.accelerator.is_main_process:
+                                bad_params = [
+                                    name
+                                    for name, p in self.accelerator.unwrap_model(
+                                        self.objective
+                                    ).named_parameters()
+                                    if p.grad is not None
+                                    and not bool(torch.isfinite(p.grad).all())
+                                ][:3]
+                                print(
+                                    f"[warn] step {self.global_step}: skipping non-finite "
+                                    f"update (loss={float(self.last_loss):.4g}, "
+                                    f"jepa={float(out['jepa_loss'].detach()):.4g}, "
+                                    f"vicreg={float(out['vicreg_loss'].detach()):.4g}, "
+                                    f"sigreg={float(out['sigreg_loss'].detach()):.4g}, "
+                                    f"n_mask={int(out['mask'].sum().item())}, "
+                                    f"grad_norm={float(grad_norm) if grad_norm is not None else float('nan'):.4g}, "
+                                    f"bad_grads={bad_params})",
+                                    flush=True,
+                                )
+                        else:
+                            self.optimizer.step()
+                            step_skipped = bool(
+                                getattr(
+                                    self.accelerator,
+                                    "optimizer_step_was_skipped",
+                                    False,
+                                )
+                            )
+                            if not step_skipped:
+                                self.scheduler.step()
+                                self._apply_head_lr()
+                                self.global_step += 1
+                                self.last_momentum = self._update_ema()
                         self.optimizer.zero_grad(set_to_none=True)
 
                 self.micro_step += 1
@@ -792,6 +887,7 @@ def build_trainer(cfg: Any, accelerator: Optional[Accelerator] = None) -> EEGTra
             "seed",
             "subject_alpha",
             "subject_warmup_steps",
+            "verbose",
         )
         if key in trainer_cfg
     }

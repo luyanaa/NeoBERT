@@ -1,0 +1,240 @@
+# Layer-1 EEG corpus specification (first batch).
+#
+# This file is a manifest of *where the data is* and *what policy applies*,
+# not a downloader.  Point each `paths` entry at a local mirror or a mounted
+# cluster filesystem.  The source adapters are lazy: only the libraries needed
+# by an enabled source are imported.
+#
+# First-batch priority follows EEG-Datasets.md Section F:
+#   * native >=19 channels and >=200 Hz for primary pretraining;
+#   * no spatial interpolation of sparse (<19 ch) datasets;
+#   * clip TUAB/TUEV, SEED, sleep and BCI benchmarks from the train pool;
+#   * subject-level train/val split with a stable hash, never window-level.
+#
+# Run:
+#   .venv/bin/python -m neobert.eeg.ingest --config conf/eeg_sources.yaml
+#
+# Then train:
+#   .venv/bin/python train.py +experiment=eeg_pretraining
+#
+# The corpus root is deliberately separate from `conf/eeg_pretraining.yaml`'s
+# default so that a partially built corpus is never picked up by accident.
+
+corpus:
+  root_dir: data/eeg_corpus_v1
+  manifest_format: parquet
+  max_shard_bytes: 2147483648
+  # Subject-level validation.  Explicit IDs take precedence; the stable hash is
+  # used for the remaining subjects.  Same subject -> same split on every run.
+  val_fraction: 0.05
+  val_subjects: []
+  heldout_datasets:
+    - bnci2014_001
+    - bcic_2a
+    - tuab
+    - tuev
+    - faced
+    - seed
+    - isruc_sleep
+    - sleep_edf
+    - chb_mit
+    - siena
+  heldout_subject_ids: []
+  # For TUEG, extract subject IDs from TUAB/TUEV and list them here (or in a
+  # newline-separated file) before building the train pool.  Dataset-level
+  # exclusion alone does not catch TUEG recordings from the evaluation patients.
+  # heldout_subject_ids_file: /data/eeg/heldout_tuh_subjects.txt
+  skip_heldout: true
+  continue_on_error: true
+  verify: true
+  # Native-density / rate gates.  Sparse datasets are Stage-2, not here.
+  constraints:
+    min_channels: 19
+    max_channels: 256
+    min_sfreq: 200.0
+    min_record_seconds: 15.0
+  preprocess:
+    target_sfreq: 256.0
+    bandpass: [0.5, 45.0]
+    highpass_before_resample: 0.5
+    notch_freqs: [50.0, 60.0]
+    notch_q: 30.0
+    filter_order: 4
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+    max_abs_uv: 500.0
+    min_std_uv: 0.1
+    max_constant_frac: 0.20
+    min_valid_channel_frac: 0.50
+    min_valid_channels: 8
+    allow_sparse: false
+
+sources:
+  # ---- Tier A: open / clinical B0 (highest volume first) -------------------
+  # I-CARE: PhysioNet, 19 channels, mostly 200 Hz, EDF.  Already referenced;
+  # preserve its reference and let bad-channel QC mask it.
+  - name: icare
+    kind: mne
+    dataset_id: icare
+    paths:
+      - /data/eeg/icare/raw
+    suffixes: [.edf]
+    split: by_subject
+    reference_type: unknown
+    units: uV
+    coords: montage
+
+  # TUH EEG Corpus (TUEG): clinical EDFs, 19+ channels, 250/256 Hz.
+  # Ingest in file shards so a failed EDF cannot poison the whole build.
+  - name: tuh_tueg
+    kind: mne
+    dataset_id: tuh_tueg
+    paths:
+      - /data/eeg/tuh/tueg
+    suffixes: [.edf]
+    split: by_subject
+    # TUEG EDF stems look like 00000001_s001_t000; keep the patient, not the
+    # session, as the split/leakage unit.
+    subject_regex: "^(?P<subject>[^_]+)_s"
+    reference_type: average
+    units: uV
+    coords: montage
+    max_files: 50000
+
+  # NMT: public scalp EEG, EDF/EEGLAB depending on release.
+  - name: nmt
+    kind: mne
+    dataset_id: nmt
+    paths:
+      - /data/eeg/nmt
+    suffixes: [.edf, .set]
+    split: by_subject
+    reference_type: average
+    units: uV
+    coords: montage
+
+  # HarMNqEEG: 19-channel, 200 Hz; use the EDF release when present.
+  - name: harmnqeeg
+    kind: mne
+    dataset_id: harmnqeeg
+    paths:
+      - /data/eeg/harmnqeeg
+    suffixes: [.edf]
+    split: by_subject
+    reference_type: unknown
+    units: uV
+    coords: montage
+
+  # OpenNeuro clinical EDF/BIDS collection.  Kept in the train pool only if it
+  # is not listed in heldout_datasets above.
+  - name: ds005385
+    kind: mne
+    dataset_id: ds005385
+    paths:
+      - /data/eeg/openneuro/ds005385
+    suffixes: [.edf, .vhdr]
+    split: by_subject
+    reference_type: unknown
+    units: uV
+    coords: montage
+
+  # ---- Tier B: high-density long-context B2/B3 -----------------------------
+  # HBN: EGI .set, 128 channels, 500 Hz.  Large per-subject files; the writer
+  # emits B3 shards and the LUNA backbone keeps temporal cost linear.
+  - name: hbn
+    kind: mne
+    dataset_id: hbn
+    paths:
+      - /data/eeg/hbn
+    suffixes: [.set, .fif]
+    split: by_subject
+    reference_type: unknown
+    units: uV
+    coords: montage
+    # Bound peak RAM for 128ch/500Hz subject runs; edge windows are QC-gated.
+    chunk_seconds: 600.0
+
+  # TDBrain: BrainVision .vhdr, 33 channels, 500 Hz.
+  - name: tdbrain
+    kind: mne
+    dataset_id: tdbrain
+    paths:
+      - /data/eeg/tdbrain
+    suffixes: [.vhdr]
+    split: by_subject
+    reference_type: unknown
+    units: uV
+    coords: montage
+    chunk_seconds: 900.0
+
+  # LEMON: BrainVision / EDF, 62 channels, research resting state.
+  - name: lemon
+    kind: mne
+    dataset_id: lemon
+    paths:
+      - /data/eeg/lemon
+    suffixes: [.vhdr, .edf]
+    split: by_subject
+    reference_type: average
+    units: uV
+    coords: montage
+    chunk_seconds: 900.0
+
+  # ---- Adapter examples (disabled until local data is staged) -------------
+  # FieldTrip struct: labels and fsample come from the struct; channel names are
+  # optional.  `concat_trials` is for short epoched files; continuous raw data
+  # should use the MNE source instead.
+  - name: fieldtrip_example
+    enabled: false
+    kind: fieldtrip
+    dataset_id: fieldtrip_example
+    paths:
+      - /data/eeg/fieldtrip
+    suffixes: [.mat]
+    split: by_subject
+    concat_trials: true
+    units: uV
+
+  # TorchEEG: construct the dataset in Python, then return it from a factory.
+  # TorchEEG objects are usually epoched; concat_trials=True makes 5 s windows
+  # possible without pretending the epochs are continuous.
+  - name: torcheeg_example
+    enabled: false
+    kind: torcheeg
+    dataset_id: torcheeg_example
+    factory: my_eeg_sources:build_seed_dataset
+    factory_kwargs:
+      root_path: /data/eeg/seed
+      io_path: /data/eeg/cache/seed
+    subject_id: sub-01
+    # Leave empty to read `dataset.channels`; override for a fixed montage.
+    channel_names: []
+    sfreq: 200.0
+    split: by_subject
+    concat_trials: true
+    units: uV
+
+  # Braindecode: prefer raw runs for pretraining; fall back to windows only if
+  # the dataset has no `.raw` attachment.
+  - name: braindecode_example
+    enabled: false
+    kind: braindecode
+    dataset_id: braindecode_example
+    factory: my_eeg_sources:build_braindecode_dataset
+    factory_kwargs:
+      root_path: /data/eeg/moabb
+    split: by_subject
+    use_raw: true
+    concat_windows: true
+    units: uV
+
+  # MOABB: `get_data()` yields subject -> session -> run -> MNE Raw.  Keep
+  # held-out MOABB benchmarks out of this source, or list them in
+  # heldout_datasets so the writer rejects them.
+  - name: moabb_example
+    enabled: false
+    kind: moabb
+    dataset_id: moabb_example
+    factory: my_eeg_sources:build_moabb_dataset
+    split: by_subject
+    units: uV

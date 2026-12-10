@@ -106,6 +106,52 @@ def _safe_key_mask(mask: torch.Tensor) -> torch.Tensor:
     return mask | ~mask.any(dim=-1, keepdim=True)
 
 
+def _sdpa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor] = None,
+    dropout_p: float = 0.0,
+    training: bool = False,
+) -> torch.Tensor:
+    """Scaled dot-product attention with an MPS-safe fp32 fallback.
+
+    On CUDA and CPU this dispatches directly to ``F.scaled_dot_product_attention``
+    with zero overhead (preserving FlashAttention / cuDNN SDPA on GPUs).
+    On Apple Silicon MPS (PyTorch 2.5), Metal SDPA intermittently emits NaN
+    gradients in ``SafeSoftmaxBackward`` when given boolean or ``-inf``
+    broadcast masks even in fp32; an explicit fp32 math path with a finite
+    ``-1e9`` mask avoids ``0 * inf = NaN`` in backward.
+    """
+    p = float(dropout_p) if training else 0.0
+    if query.device.type != "mps":
+        return F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask, dropout_p=p
+        )
+
+    out_dtype = query.dtype
+    with torch.autocast(device_type="mps", enabled=False):
+        q = query.float()
+        k = key.float()
+        v = value.float()
+        scale = 1.0 / math.sqrt(q.shape[-1])
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+        if attn_mask is not None:
+            if attn_mask.dtype == torch.bool:
+                scores = scores.masked_fill(~attn_mask, -1e9)
+            else:
+                bias = attn_mask.float()
+                scores = scores + torch.where(
+                    torch.isfinite(bias), bias, torch.full_like(bias, -1e9)
+                )
+        scores = scores - scores.amax(dim=-1, keepdim=True)
+        attn = torch.softmax(scores, dim=-1)
+        if p > 0.0:
+            attn = F.dropout(attn, p=p, training=True)
+        out = torch.matmul(attn, v)
+    return out.to(out_dtype)
+
+
 class LegendreBias(nn.Module):
     """Learnable pairwise electrode bias from a truncated Legendre expansion.
 
@@ -210,11 +256,6 @@ class SpatialAttention(nn.Module):
         # dtype.  No-op outside autocast.
         key = key.to(query.dtype)
         value = value.to(query.dtype)
-        # MPS fp16 SDPA can return NaNs from SafeSoftmaxBackward when the
-        # boolean mask has fully masked temporal rows combined with a sparse
-        # spatial key set.  Compute attention in fp32 for the autocast path.
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            query, key, value = query.float(), key.float(), value.float()
 
         raw_mask = key_valid.reshape(batch * times, channels)
         has_valid = raw_mask.any(dim=-1)
@@ -228,23 +269,14 @@ class SpatialAttention(nn.Module):
             attn_mask = bias.to(query.dtype).masked_fill(
                 ~mask[:, None, None, :], float("-inf")
             )
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            with torch.autocast(device_type="mps", enabled=False):
-                out = F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    attn_mask=attn_mask,
-                    dropout_p=self.attn_dropout if self.training else 0.0,
-                )
-        else:
-            out = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_dropout if self.training else 0.0,
-            )
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
         out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch * times, channels, hidden)
         return self.wo(out.reshape(batch, times, channels, hidden))
@@ -321,8 +353,6 @@ class TemporalAttention(nn.Module):
         # Same MPS autocast dtype guard as SpatialAttention.
         key = key.to(query.dtype)
         value = value.to(query.dtype)
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            query, key, value = query.float(), key.float(), value.float()
 
         raw_mask = key_valid.permute(0, 2, 1).reshape(batch * channels, times)
         has_valid = raw_mask.any(dim=-1)
@@ -356,23 +386,14 @@ class TemporalAttention(nn.Module):
             attn_mask = window_mask[:, None, :, :]
         else:
             attn_mask = mask[:, None, None, :]
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            with torch.autocast(device_type="mps", enabled=False):
-                out = F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    attn_mask=attn_mask,
-                    dropout_p=self.attn_dropout if self.training else 0.0,
-                )
-        else:
-            out = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_dropout if self.training else 0.0,
-            )
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
         out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch * channels, times, hidden)
         out = out.reshape(batch, channels, times, hidden).permute(0, 2, 1, 3)
@@ -441,29 +462,18 @@ class FullAttention(nn.Module):
         key = apply_rotary(key, cos, sin)
         key = key.to(query.dtype)
         value = value.to(query.dtype)
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            query, key, value = query.float(), key.float(), value.float()
 
         raw_mask = key_valid.reshape(batch, tokens)
         has_valid = raw_mask.any(dim=-1)
         mask = _safe_key_mask(raw_mask)
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            with torch.autocast(device_type="mps", enabled=False):
-                out = F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    attn_mask=mask[:, None, None, :],
-                    dropout_p=self.attn_dropout if self.training else 0.0,
-                )
-        else:
-            out = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=mask[:, None, None, :],
-                dropout_p=self.attn_dropout if self.training else 0.0,
-            )
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=mask[:, None, None, :],
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
         out = out * has_valid[:, None, None, None].to(out.dtype)
         out = out.transpose(1, 2).reshape(batch, tokens, hidden)
         return self.wo(out).reshape(batch, times, channels, hidden)
@@ -538,27 +548,14 @@ class QueryUnification(nn.Module):
         if mask is not None:
             has_valid = mask.any(dim=-1)
             mask = _safe_key_mask(mask)
-        if query.device.type == "mps" and torch.is_autocast_enabled("mps"):
-            with torch.autocast(device_type="mps", enabled=False):
-                out = F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    attn_mask=(
-                        mask[:, None, None, :] if mask is not None else None
-                    ),
-                    dropout_p=dropout if training else 0.0,
-                )
-        else:
-            out = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=(
-                    mask[:, None, None, :] if mask is not None else None
-                ),
-                dropout_p=dropout if training else 0.0,
-            )
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=mask[:, None, None, :] if mask is not None else None,
+            dropout_p=dropout,
+            training=training,
+        )
         if has_valid is not None:
             out = out * has_valid[:, None, None, None].to(out.dtype)
         return out
