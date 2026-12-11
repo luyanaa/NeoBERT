@@ -16,16 +16,18 @@ import sys
 import time
 
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
-PINNED_COMMIT = "8e317c808056d5d1cb160b26000deafbded7ea5d"  # exp/kaggle-seeds
+PINNED_COMMIT = "PENDING"  # exp/kaggle-a11-f1-f0
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
-WORK_DIR = "/kaggle/working/eegmmidb_seeds"
+WORK_DIR = "/kaggle/working/eegmmidb_a11_f1_f0"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
 
 NUM_SUBJECTS = 105
-ARMS = "A0_random_init_hybrid_stem A7_tc_sigreg_hybrid_hard_mask"
+ARMS = ("A0_random_init_hybrid_stem A7_tc_sigreg_hybrid_hard_mask "
+        "A11_tc_sigreg_hybrid_hard_mask_mixed "
+        "A12_tc_sigreg_hybrid_hard_mask_f1 A13_tc_sigreg_hybrid_hard_mask_f0")
 MAX_STEPS = 5000
 # Training seeds; probe folds stay fixed at --probe-seed 42.
-SEED_ARGS = ["--seeds", "42", "43", "44"]
+SEED_ARGS = ["--seed", "42"]
 
 
 def run(cmd, **kwargs):

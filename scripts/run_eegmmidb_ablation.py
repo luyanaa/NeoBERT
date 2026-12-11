@@ -66,6 +66,26 @@ KNOWN_PROBLEMATIC_SUBJECTS = {88, 89, 92, 100}
 MI_LR_RUNS = (4, 8, 12)
 ALL_RUNS = tuple(range(1, 15))
 
+def layer_pattern(kind: str, num_layers: int) -> Tuple[str, ...]:
+    """Attention layout presets, scaled to the backbone depth.
+
+    ``f3`` keeps the reference ``[t, s, t, f]`` cycle, ``f1`` keeps a single
+    full-cross-axis layer in the last block, ``f0`` removes full attention
+    entirely (both axes factorised).  Ties the ablation to ``num_hidden_layers``
+    so the same arm definition works on Tiny and Anchor configs.
+    """
+    if num_layers < 2:
+        raise ValueError("layer pattern needs at least 2 layers")
+    if kind == "f3":
+        return tuple("t s t f".split()[i % 4] for i in range(num_layers))
+    if kind == "f1":
+        head = tuple("t s".split()[i % 2] for i in range(num_layers - 2))
+        return head + ("t", "f")
+    if kind == "f0":
+        return tuple("t s".split()[i % 2] for i in range(num_layers))
+    raise ValueError(f"unknown layer pattern {kind!r}")
+
+
 ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
     "A0_random_init": {
         "train": False,
@@ -247,6 +267,56 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
             "spatial_prob": 0.2,
             "spatial_radius": 0.09,
             "channel_consistent": False,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    # Attention-layout ablation on the locked recipe: one full-cross-axis layer
+    # (F1) versus none (F0), both keeping the hybrid stem and hard masking.
+    "A12_tc_sigreg_hybrid_hard_mask_f1": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "layer_pattern": "f1",
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A13_tc_sigreg_hybrid_hard_mask_f0": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "layer_pattern": "f0",
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
         },
         "objective": {
             "vicreg_weight": 0.0,
@@ -1250,6 +1320,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arm_cfg["masking"].update(arm_spec["masking"])
         if arm_spec.get("schedule"):
             arm_cfg["schedule"].update(arm_spec["schedule"])
+        if arm_spec.get("layer_pattern"):
+            arm_cfg["model"]["layer_types"] = layer_pattern(
+                str(arm_spec["layer_pattern"]),
+                int(arm_cfg["model"]["num_hidden_layers"]),
+            )
         arm_cfg["objective"].update(arm_spec["objective"])
         run_name = arm_name if len(seeds) == 1 else f"{arm_name}_seed{seed}"
         arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / run_name)
@@ -1277,7 +1352,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"[train] {arm_name}: device={device}, max_steps={arm_cfg['trainer']['max_steps']}, "
                 f"stem={arm_cfg['model'].get('stem_type', 'linear')}, "
                 f"span={mask_cfg.get('span_choices')} span_prob={mask_cfg.get('span_prob')}, "
-                f"fft={arm_cfg['objective'].get('use_fft', False)}",
+                f"fft={arm_cfg['objective'].get('use_fft', False)}, "
+                f"layers={''.join(arm_cfg['model'].get('layer_types') or [])}",
                 flush=True,
             )
             def _capture_init(model) -> None:
