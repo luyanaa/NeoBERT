@@ -16,7 +16,7 @@ import sys
 import time
 
 REPO_URL = "https://github.com/luyanaa/NeoBERT"
-PINNED_COMMIT = "PENDING"  # exp/kaggle-a11-f1-f0
+PINNED_COMMIT = "b4e49c4ffa2aea2757d9252d6336a3b5abd25fef"  # exp/kaggle-a11-f1-f0
 REPO_DIR = "/tmp/NeoBERT"  # outside /kaggle/working: keeps the kernel output snapshot small
 WORK_DIR = "/kaggle/working/eegmmidb_a11_f1_f0"
 LOG_FILE = "/kaggle/working/ablation_stdout.log"
