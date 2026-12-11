@@ -180,6 +180,83 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
             "dict_weight": 0.0,
         },
     },
+    # Hard-mask sweeps: longer blocks, denser coverage, and a mixed recipe that
+    # keeps a fifth of the masks spatial with a radius wider than volume
+    # conduction, so multi-montage pretraining does not reopen the shortcut.
+    "A9_tc_sigreg_hybrid_hard_mask_long": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "masking": {
+            "span_choices": [6, 8, 10],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A10_tc_sigreg_hybrid_hard_mask_dense": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "schedule": {
+            "start_ratio": 0.7,
+            "end_ratio": 0.7,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A11_tc_sigreg_hybrid_hard_mask_mixed": {
+        "train": True,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 0.8,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.2,
+            "spatial_radius": 0.09,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
     # Latent JEPA + log-magnitude spectral anchor on the reconstruct support.
     "A8_tc_sigreg_hybrid_fft": {
         "train": True,
@@ -738,6 +815,25 @@ def _fit_predict_linear_probe(
         return head(x_te_t).argmax(dim=-1).numpy()
 
 
+def _subject_oof_scores(
+    subjects: np.ndarray, labels: np.ndarray, pred: np.ndarray
+) -> Dict[str, Dict[str, int]]:
+    """Per-subject out-of-fold counts, so paired tests can use subjects as units."""
+    out: Dict[str, Dict[str, int]] = {}
+    for value in np.unique(subjects):
+        mask = subjects == value
+        y, p = labels[mask], pred[mask]
+        out[str(int(value))] = {
+            "n": int(mask.sum()),
+            "correct": int((y == p).sum()),
+            "n0": int((y == 0).sum()),
+            "n1": int((y == 1).sum()),
+            "c0": int(((y == 0) & (p == 0)).sum()),
+            "c1": int(((y == 1) & (p == 1)).sum()),
+        }
+    return out
+
+
 def evaluate_subject_grouped_probe(
     features: np.ndarray,
     labels: np.ndarray,
@@ -745,8 +841,14 @@ def evaluate_subject_grouped_probe(
     n_folds: int = 5,
     seed: int = 42,
     reg_c: float = 1.0,
-) -> Dict[str, float]:
-    """Strict subject-grouped K-fold CV on held-out probe subjects."""
+    return_oof: bool = False,
+) -> Dict[str, Any]:
+    """Strict subject-grouped K-fold CV on held-out probe subjects.
+
+    With ``return_oof`` the per-subject out-of-fold predictions are returned as
+    counts; each subject is then an independent unit for paired tests instead
+    of a 5-fold mean whose folds share most of their training data.
+    """
     unique_subjs = sorted(set(subjects.tolist()))
     k = min(int(n_folds), len(unique_subjs))
     if k < 2:
@@ -756,6 +858,7 @@ def evaluate_subject_grouped_probe(
     shuffled = rng.permutation(unique_subjs)
     folds = np.array_split(shuffled, k)
 
+    oof_pred = np.full(labels.shape, -1, dtype=np.int64)
     ba_scores: List[float] = []
     nba_scores: List[float] = []
     for fold_idx in range(k):
@@ -769,13 +872,14 @@ def evaluate_subject_grouped_probe(
             seed=seed + fold_idx,
             reg_c=reg_c,
         )
+        oof_pred[test_mask] = y_pred
         y_true = labels[test_mask]
         nba = normalized_balanced_accuracy(y_true, y_pred, num_classes=2)
         ba = 0.5 + 0.5 * nba
         ba_scores.append(ba)
         nba_scores.append(nba)
 
-    return {
+    result: Dict[str, Any] = {
         "balanced_accuracy_mean": float(np.mean(ba_scores)),
         "balanced_accuracy_std": float(np.std(ba_scores)),
         "normalized_ba_mean": float(np.mean(nba_scores)),
@@ -784,6 +888,9 @@ def evaluate_subject_grouped_probe(
         "num_trials": int(len(labels)),
         "num_subjects": len(unique_subjs),
     }
+    if return_oof:
+        result["oof_subjects"] = _subject_oof_scores(subjects, labels, oof_pred)
+    return result
 
 
 def _resolve_device() -> torch.device:
@@ -795,19 +902,26 @@ def _resolve_device() -> torch.device:
 
 
 def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
+    """Primary table: MI probes at the last and middle readouts, plus EC/EO.
+
+    The middle layer is reported next to the last one because trained arms peak
+    there in every run so far, while random-init references do not.
+    """
     lines = [
-        "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos | Mean BA (%) | Mean Norm BA (%) | Spatial BA (%) | Spatial Norm BA (%) | Delta Spatial vs A0 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos "
+        "| MI mean BA (%) | MI spatial last (%) | MI spatial mid (%) "
+        "| EC/EO last (%) | EC/EO mid (%) | Delta MI mid vs A0 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    a0_spatial_nba = next(
+    a0_mid = next(
         (
-            r["spatial_probe"]["normalized_ba_mean"]
+            r["readouts"]["mid"]["spatial"]["normalized_ba_mean"]
             for r in rows
             if r["arm"] == "A0_random_init"
         ),
         next(
             (
-                r["spatial_probe"]["normalized_ba_mean"]
+                r["readouts"]["mid"]["spatial"]["normalized_ba_mean"]
                 for r in rows
                 if r["arm"] == "A0_random_init_hybrid_stem"
             ),
@@ -816,22 +930,37 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
     )
     for row in rows:
         p = row["probe"]
-        sp = row["spatial_probe"]
+        mi = row.get("readouts", {})
+        rest = row.get("rest_readouts", {})
+
+        def _cell(scope: Dict[str, Any], name: str) -> str:
+            if name not in scope:
+                return "-"
+            probe = scope[name]["spatial"]
+            return (
+                f"{probe['balanced_accuracy_mean'] * 100.0:.2f} ± "
+                f"{probe['balanced_accuracy_std'] * 100.0:.2f}"
+            )
+
         t = row.get("train_metrics", {})
-        delta = (sp["normalized_ba_mean"] - a0_spatial_nba) * 100.0
+        delta = (
+            mi["mid"]["spatial"]["normalized_ba_mean"] - a0_mid
+        ) * 100.0 if "mid" in mi else 0.0
         eff_rank = f"{t['repr_eff_rank']:.1f}" if "repr_eff_rank" in t else "-"
         std_min = f"{t['repr_std_min']:.3f}" if "repr_std_min" in t else "-"
         cos = f"{t['online_target_cos']:.3f}" if "online_target_cos" in t else "-"
+        seed = f" s{row['seed']}" if "seed" in row else ""
         lines.append(
-            f"| {row['arm']} "
+            f"| {row['arm']}{seed} "
             f"| {row['budget']['encoder_params']:,} "
             f"| {eff_rank} "
             f"| {std_min} "
             f"| {cos} "
             f"| {p['balanced_accuracy_mean'] * 100.0:.2f} ± {p['balanced_accuracy_std'] * 100.0:.2f} "
-            f"| {p['normalized_ba_mean'] * 100.0:.2f} ± {p['normalized_ba_std'] * 100.0:.2f} "
-            f"| {sp['balanced_accuracy_mean'] * 100.0:.2f} ± {sp['balanced_accuracy_std'] * 100.0:.2f} "
-            f"| {sp['normalized_ba_mean'] * 100.0:.2f} ± {sp['normalized_ba_std'] * 100.0:.2f} "
+            f"| {_cell(mi, 'last')} "
+            f"| {_cell(mi, 'mid')} "
+            f"| {_cell(rest, 'last')} "
+            f"| {_cell(rest, 'mid')} "
             f"| {delta:+.2f} |"
         )
     return "\n".join(lines)
@@ -899,6 +1028,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Ablation arms to run",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Run every arm under several training seeds in one session",
+    )
+    parser.add_argument(
+        "--probe-seed",
+        type=int,
+        default=42,
+        help="Fixed seed for probe folds/CV, independent of training seeds",
+    )
     parser.add_argument(
         "--rebuild-corpus",
         action="store_true",
@@ -987,30 +1129,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         feats: Dict[str, Dict[str, np.ndarray]],
         labels: np.ndarray,
         subjects: np.ndarray,
-    ) -> Dict[str, Dict[str, Dict[str, float]]]:
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        # Probe folds and probe hyper-parameters are fixed across training seeds,
+        # so per-subject OOF differences isolate the representation, not the split.
         return {
             name: {
                 "mean": evaluate_subject_grouped_probe(
-                    f["mean"], labels, subjects, n_folds=5, seed=args.seed, reg_c=1.0
+                    f["mean"], labels, subjects, n_folds=5, seed=args.probe_seed,
+                    reg_c=1.0, return_oof=True,
                 ),
                 "spatial": evaluate_subject_grouped_probe(
-                    f["spatial"], labels, subjects, n_folds=5, seed=args.seed, reg_c=0.1
+                    f["spatial"], labels, subjects, n_folds=5, seed=args.probe_seed,
+                    reg_c=0.1, return_oof=True,
                 ),
             }
             for name, f in feats.items()
         }
 
-    for arm_name in args.arms:
+    seeds = [int(value) for value in (args.seeds or [args.seed])]
+
+    def _run_arm(arm_name: str, seed: int) -> None:
         arm_spec = ABLATION_ARMS[arm_name]
         arm_cfg = copy.deepcopy(base_cfg)
+        arm_cfg["trainer"]["seed"] = int(seed)
         if arm_spec.get("model"):
             arm_cfg["model"].update(arm_spec["model"])
         if arm_spec.get("masking"):
             arm_cfg["masking"].update(arm_spec["masking"])
+        if arm_spec.get("schedule"):
+            arm_cfg["schedule"].update(arm_spec["schedule"])
         arm_cfg["objective"].update(arm_spec["objective"])
-        arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / arm_name)
+        run_name = arm_name if len(seeds) == 1 else f"{arm_name}_seed{seed}"
+        arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / run_name)
 
-        print(f"\n=== Running {arm_name} ===")
+        print(f"\n=== Running {arm_name} (seed {seed}) ===")
         train_metrics: Dict[str, float] = {}
         if not arm_spec["train"]:
             m_cfg = dict(arm_cfg["model"])
@@ -1020,7 +1172,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if m_type == "luna"
                 else EEGNeoBERT(EEGModelConfig(**m_cfg))
             )
-            trunk = make_random_init_reference(base_model, seed=args.seed)
+            trunk = make_random_init_reference(base_model, seed=seed)
         else:
             mask_cfg = arm_cfg.get("masking", {})
             print(
@@ -1058,6 +1210,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         results.append(
             {
                 "arm": arm_name,
+                "seed": int(seed),
                 "budget": budget,
                 "train_metrics": train_metrics,
                 "probe": probe_res,
@@ -1080,6 +1233,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"last2 spatial BA={mi_probes['last2']['spatial']['balanced_accuracy_mean'] * 100:.2f}%"
         )
 
+    for seed in seeds:
+        for arm_name in args.arms:
+            _run_arm(arm_name, seed)
+
     md_table = _format_markdown_table(results)
     scan_table = _format_scan_table(results)
     print("\n" + md_table + "\n")
@@ -1087,6 +1244,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     summary_payload = {
         "seed": args.seed,
+        "seeds": seeds,
+        "probe_seed": int(args.probe_seed),
         "num_subjects": args.num_subjects,
         "train_subjects": train_subjs,
         "val_subjects": val_subjs,
