@@ -246,7 +246,7 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
             "bilateral_prob": 0.0,
             "spatial_prob": 0.2,
             "spatial_radius": 0.09,
-            "channel_consistent": True,
+            "channel_consistent": False,
         },
         "objective": {
             "vicreg_weight": 0.0,
@@ -431,6 +431,45 @@ def _epoch_tokens(
     return patches, coords
 
 
+CORPUS_PREPROCESS = {
+    "bandpass": [0.5, 45.0],
+    "notch": [50.0, 60.0],
+    "reference": "average",
+    "normalization": "robust",
+    "clamp": 10.0,
+    "max_abs_uv": 500.0,
+    "min_std_uv": 0.1,
+    "min_valid_channel_frac": 0.50,
+}
+
+
+def corpus_fingerprint(
+    *,
+    train_subjects: Sequence[int],
+    val_subjects: Sequence[int],
+    runs: Sequence[int],
+    window_seconds: float,
+    target_sfreq: float,
+) -> str:
+    """Identity of the data a corpus was built from.
+
+    A stale corpus that silently serves a different subject split leaks probe
+    subjects into pretraining, so reuse is gated on this digest.
+    """
+    import hashlib
+
+    payload = {
+        "train": sorted(int(value) for value in train_subjects),
+        "val": sorted(int(value) for value in val_subjects),
+        "runs": sorted(int(value) for value in runs),
+        "window_seconds": float(window_seconds),
+        "target_sfreq": float(target_sfreq),
+        "preprocess": CORPUS_PREPROCESS,
+    }
+    blob = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
 def build_eegmmidb_corpus(
     *,
     corpus_dir: Path,
@@ -444,10 +483,31 @@ def build_eegmmidb_corpus(
 ) -> Dict[str, Any]:
     """Download EEGMMIDB runs for pretrain subjects and write Layer-2 shards."""
     meta_path = corpus_dir / "build_meta.json"
+    expected_fingerprint = corpus_fingerprint(
+        train_subjects=train_subjects,
+        val_subjects=val_subjects,
+        runs=runs,
+        window_seconds=window_seconds,
+        target_sfreq=target_sfreq,
+    )
     if meta_path.is_file() and not rebuild:
-        print(f"[corpus] Reusing existing shard corpus at {corpus_dir}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        stored = meta.get("corpus_fingerprint")
+        if stored is None:
+            raise RuntimeError(
+                f"{corpus_dir} predates corpus fingerprints; rebuild it with "
+                "--rebuild-corpus so the subject split can be verified"
+            )
+        if stored != expected_fingerprint:
+            raise RuntimeError(
+                f"corpus fingerprint mismatch at {corpus_dir}: "
+                f"stored={stored} expected={expected_fingerprint}. "
+                "The existing shards were built from a different subject split, "
+                "runs or preprocessing; pass --rebuild-corpus."
+            )
+        print(f"[corpus] Reusing verified shard corpus at {corpus_dir}")
         verify_shard_corpus(corpus_dir)
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        return meta
 
     print(
         f"[corpus] Building {window_seconds:.1f}s shards at {corpus_dir} "
@@ -508,6 +568,12 @@ def build_eegmmidb_corpus(
                 print(f"  [warn] S{subj:03d} R{run_idx:02d} skipped: {exc}")
 
     meta = writer.finalize()
+    meta["corpus_fingerprint"] = expected_fingerprint
+    meta["split_subjects"] = {
+        "train": sorted(int(value) for value in train_subjects),
+        "val": sorted(int(value) for value in val_subjects),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     verify_shard_corpus(corpus_dir)
     print(f"[corpus] Finalized {total_windows} windows ({meta.get('counts', {})})")
     return meta
@@ -930,24 +996,20 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
     lines = [
         "| Arm | Encoder Params | Eff. Rank | Std Min | Online-Target Cos "
         "| MI mean BA (%) | MI spatial last (%) | MI spatial mid (%) "
-        "| EC/EO last (%) | EC/EO mid (%) | Delta MI mid vs A0 |",
+        "| EC/EO last (%) | EC/EO mid (%) | Δ MI mid BA (pp) vs A0 |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    a0_mid = next(
-        (
-            r["readouts"]["mid"]["spatial"]["normalized_ba_mean"]
-            for r in rows
-            if r["arm"] == "A0_random_init"
-        ),
-        next(
-            (
-                r["readouts"]["mid"]["spatial"]["normalized_ba_mean"]
-                for r in rows
-                if r["arm"] == "A0_random_init_hybrid_stem"
-            ),
-            0.0,
-        ),
-    )
+    # Per-seed baseline: a multi-seed table must not subtract seed 42's A0 from
+    # every arm.  Deltas are in actual balanced-accuracy points (pp); the
+    # normalized BA is a separate, class-balanced scaling and is not mixed here.
+    baseline_by_seed = {}
+    for row in rows:
+        if not row["arm"].startswith("A0"):
+            continue
+        mid = row.get("readouts", {}).get("mid", {}).get("spatial")
+        if mid is not None:
+            baseline_by_seed[int(row.get("seed", 0))] = mid["balanced_accuracy_mean"]
+    fallback_baseline = next(iter(baseline_by_seed.values()), 0.0)
     for row in rows:
         p = row["probe"]
         mi = row.get("readouts", {})
@@ -963,8 +1025,9 @@ def _format_markdown_table(rows: Sequence[Dict[str, Any]]) -> str:
             )
 
         t = row.get("train_metrics", {})
+        baseline = baseline_by_seed.get(int(row.get("seed", 0)), fallback_baseline)
         delta = (
-            mi["mid"]["spatial"]["normalized_ba_mean"] - a0_mid
+            mi["mid"]["spatial"]["balanced_accuracy_mean"] - baseline
         ) * 100.0 if "mid" in mi else 0.0
         eff_rank = f"{t['repr_eff_rank']:.1f}" if "repr_eff_rank" in t else "-"
         std_min = f"{t['repr_std_min']:.3f}" if "repr_std_min" in t else "-"
@@ -1094,9 +1157,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     base_cfg["data"]["corpus_dir"] = str(corpus_dir)
 
     train_subjs, val_subjs, probe_subjs = _select_subjects(args.num_subjects, args.seed)
+    train_set, val_set, probe_set = set(train_subjs), set(val_subjs), set(probe_subjs)
+    if train_set & probe_set or val_set & probe_set or train_set & val_set:
+        raise SystemExit(
+            "[split] refusing to start: pretrain/val/probe subject sets overlap "
+            f"(train∩probe={sorted(train_set & probe_set)}, "
+            f"val∩probe={sorted(val_set & probe_set)}, "
+            f"train∩val={sorted(train_set & val_set)})"
+        )
     print(
         f"[split] seed={args.seed} | pretrain_train={len(train_subjs)} "
-        f"| pretrain_val={len(val_subjs)} | heldout_probe={len(probe_subjs)}"
+        f"| pretrain_val={len(val_subjs)} | heldout_probe={len(probe_subjs)} "
+        "| disjoint=verified"
     )
 
     if any(ABLATION_ARMS[a]["train"] for a in args.arms):
@@ -1189,6 +1261,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print(f"\n=== Running {arm_name} (seed {seed}) ===")
         train_metrics: Dict[str, float] = {}
+        init_snapshot: Dict[str, Any] = {}
         if not arm_spec["train"]:
             m_cfg = dict(arm_cfg["model"])
             m_type = str(m_cfg.pop("model_type", "neobert")).lower()
@@ -1207,7 +1280,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"fft={arm_cfg['objective'].get('use_fft', False)}",
                 flush=True,
             )
-            trainer = run_pretraining(arm_cfg)
+            def _capture_init(model) -> None:
+                init_snapshot["trunk"] = copy.deepcopy(model).to("cpu").eval()
+
+            trainer = run_pretraining(arm_cfg, initial_state_hook=_capture_init)
             trunk = trainer.accelerator.unwrap_model(trainer.objective).trunk
             diag = getattr(trainer, "last_diagnostics", None)
             if isinstance(diag, dict):
@@ -1230,6 +1306,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         mi_probes = _probe_all(mi_feats, p_labels, p_subjects)
         rest_probes = _probe_all(rest_feats, r_labels, r_subjects)
+        matched_init = None
+        if init_snapshot:
+            init_mi = extract_readout_features(
+                init_snapshot["trunk"], p_patches, p_coords, p_valid,
+                device=device, batch_size=32,
+            )
+            init_rest = extract_readout_features(
+                init_snapshot["trunk"], r_patches, r_coords, r_valid,
+                device=device, batch_size=32,
+            )
+            matched_init = {
+                "readouts": _probe_all(init_mi, p_labels, p_subjects),
+                "rest_readouts": _probe_all(init_rest, r_labels, r_subjects),
+            }
         probe_res = mi_probes["last"]["mean"]
         spatial_probe_res = mi_probes["last"]["spatial"]
         results.append(
@@ -1244,6 +1334,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "rest_readouts": rest_probes,
                 "rest_probe": rest_probes["last"]["mean"],
                 "rest_spatial_probe": rest_probes["last"]["spatial"],
+                "matched_init": matched_init,
             }
         )
         rest_sp = rest_probes["last"]["spatial"]
@@ -1257,6 +1348,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"mid spatial BA={mi_probes['mid']['spatial']['balanced_accuracy_mean'] * 100:.2f}% | "
             f"last2 spatial BA={mi_probes['last2']['spatial']['balanced_accuracy_mean'] * 100:.2f}%"
         )
+        if matched_init is not None:
+            init_mid = (
+                matched_init["readouts"]["mid"]["spatial"]["balanced_accuracy_mean"] * 100
+            )
+            print(
+                f"[{arm_name}] init-matched MI mid BA={init_mid:.2f}% | "
+                f"training gain={mi_probes['mid']['spatial']['balanced_accuracy_mean'] * 100 - init_mid:+.2f}pp"
+            )
 
     for seed in seeds:
         for arm_name in args.arms:

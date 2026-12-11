@@ -575,6 +575,25 @@ def build_corpus(
             if line and not line.startswith("#"):
                 heldout_subject_ids.add(line)
     heldout_subjects = frozenset(heldout_subject_ids)
+    # TUH/TUEV are patient-level corpora: ingesting them for pretraining without
+    # an explicit held-out patient list leaks evaluation patients into training.
+    tuh_sources = [
+        str(_get(spec, "dataset_id", _get(spec, "name", ""))).lower()
+        for spec in sources
+        if bool(_get(spec, "enabled", True))
+    ]
+    tuh_sources = [
+        name for name in tuh_sources if name.startswith(("tuab", "tuev"))
+    ]
+    skip_heldout = bool(_get(corpus, "skip_heldout", True))
+    if tuh_sources and not skip_heldout and not heldout_subjects:
+        raise ValueError(
+            "TUH sources "
+            f"{sorted(set(tuh_sources))} are enabled while skip_heldout is false, "
+            "but no heldout_subject_ids/heldout_subject_ids_file is configured: "
+            "patient-level leakage is guaranteed. Configure the held-out patient "
+            "list or keep skip_heldout: true."
+        )
     writer = ShardWriter(
         root_dir=root,
         config=preprocess,
@@ -582,7 +601,7 @@ def build_corpus(
         manifest_format=_get(corpus, "manifest_format"),
         heldout_datasets=heldout_set,
         heldout_subject_ids=heldout_subjects,
-        skip_heldout=bool(_get(corpus, "skip_heldout", True)),
+        skip_heldout=skip_heldout,
     )
 
     report: dict[str, Any] = {

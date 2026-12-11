@@ -70,11 +70,9 @@ def build_trunk(
         }
         if not trunk:
             raise SystemExit(f"[error] no trunk.* tensors in {checkpoint}")
-        missing, unexpected = model.load_state_dict(trunk, strict=False)
-        if unexpected:
-            raise SystemExit(f"[error] unexpected keys: {unexpected[:5]}")
-        if missing:
-            print(f"[warn] missing keys filled by init: {missing[:5]}", file=sys.stderr)
+        # strict=True: a checkpoint must describe the whole encoder.  Silent
+        # random fill-in would make a "zero-shot" number meaningless.
+        model.load_state_dict(trunk, strict=True)
     return model.to(device).eval()
 
 
@@ -267,7 +265,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 mean = float(arr.mean())
                 sd = float(arr.std(ddof=1))
                 t = mean / (sd / math.sqrt(arr.size)) if sd else float("nan")
-                p = math.erfc(abs(t) / math.sqrt(2)) if sd else float("nan")
+                if sd:
+                    try:
+                        from scipy import stats
+
+                        p = float(2.0 * stats.t.sf(abs(t), df=arr.size - 1))
+                    except Exception:
+                        p = math.erfc(abs(t) / math.sqrt(2))
+                else:
+                    p = float("nan")
                 lines.append(
                     f"| {name} | {label} | {arr.size} | {mean * 100:+.2f} | "
                     f"{sd * 100:.2f} | {t:.2f} | {p:.4f} |"

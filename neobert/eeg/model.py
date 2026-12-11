@@ -36,7 +36,8 @@ class EEGModelConfig:
     num_hidden_layers: int = 12
     num_attention_heads: int = 7
     intermediate_size: int = 1792
-    patch_len: int = 32
+    # 0.5 s @ 256 Hz: matches conf/eeg_pretraining.yaml and the shard writer.
+    patch_len: int = 128
     dropout: float = 0.0
     norm_eps: float = 1e-5
     use_spd: bool = False
@@ -45,7 +46,8 @@ class EEGModelConfig:
     # EEGPT PatchNormEmbed: per-patch LayerNorm before token projection.
     patch_norm: bool = False
     # Front-end stem variant: 'linear', 'multiscale', 'spectral' or 'hybrid'.
-    stem_type: str = "linear"
+    # Hybrid is the locked recipe (linear + multi-scale conv + log-FFT).
+    stem_type: str = "hybrid"
     stem_conv_kernels: Tuple[int, ...] = (3, 7, 15)
     rope_min_wavelength: float = 0.125
     rope_max_wavelength: float = 8.0

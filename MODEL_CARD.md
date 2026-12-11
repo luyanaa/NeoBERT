@@ -104,8 +104,8 @@ and effective rank together.
 ### Input and tokenisation
 
 - Input: `(batch, time_windows, channels, patch_samples)`.
-- Default signal geometry: **256 Hz**, **5 s** windows, `patch_samples=32`
-  (0.125 s), giving **40 temporal patches per channel per window**.
+- Default signal geometry: **256 Hz**, **15 s** windows, `patch_samples=128`
+  (0.5 s), giving **30 temporal patches per channel per window**.
 - Each token carries a continuous 4D coordinate `(x, y, z, t)`; channel order
   is not a fixed vocabulary.
 - Channel count is bucketed as B0–B3 (`<=24`, `25–36`, `37–64`, `65–128`)
@@ -114,7 +114,10 @@ and effective rank together.
 
 ### `EEGNeoBERT`
 
-- Patch stem variants: linear, multiscale, spectral, hybrid.
+- Patch stem variants: linear, multiscale, spectral, hybrid. The **locked
+  default is `hybrid`** (linear + multi-scale conv + log-FFT): it is the only
+  component that beat a matched random-init control on both the MI and
+  eyes-open/closed frozen probes (21 held-out subjects, 3 seeds, p<=0.002).
 - 12-layer reference `HybridStack` with repeating `t, s, t, f` blocks:
   temporal attention, spatial attention, temporal attention, full
   cross-axis attention.
@@ -146,9 +149,13 @@ multi-depth JEPA.
 Reference configuration:
 
 - Multi-depth JEPA latent prediction with an EMA target encoder.
-- VICReg variance/covariance regularisation (`vicreg_weight=0.05`).
-- Masking: span masks, channel dropout, bilateral electrode-pair masks, and
-  spatial masks; 50% masking schedule by default.
+- Temporally-centred SIGReg regularisation (`sigreg_weight=0.05`,
+  `sigreg_temporally_centered=true`); VICReg is off in the locked recipe.
+- Masking: **full-channel time blocks only** — `span_choices=[3, 4, 5]`
+  patches (1.5-2.5 s) at a 50% budget, with channel/bilateral/spatial
+  probabilities set to 0. Mixing small-radius spatial masks lets the encoder
+  interpolate a masked token from visible neighbours at the same timestamp and
+  removes the gain over a random-init encoder.
 - Optional conditional flow-matching reconstruction head (`use_cfm`), disabled
   in the reference anchor.
 - Optional contrastive, subject-adversarial, quantile, FFT, summary, and

@@ -248,6 +248,7 @@ def _get_section(cfg: Any, key: str) -> Mapping[str, Any]:
 def run_pretraining(
     cfg: Any,
     accelerator: Optional[Accelerator] = None,
+    initial_state_hook: Optional[Any] = None,
 ) -> EEGTrainer:
     """End-to-end Layer 2 -> Layer 3 pretraining entry point."""
     trainer_cfg = dict(_get_section(cfg, "trainer"))
@@ -286,6 +287,8 @@ def run_pretraining(
     )
     accelerator.wait_for_everyone()
 
-    eeg_trainer = build_trainer(cfg, accelerator=accelerator)
+    eeg_trainer = build_trainer(
+        cfg, accelerator=accelerator, initial_state_hook=initial_state_hook
+    )
     eeg_trainer.fit(train_loader, val_dataloader=val_loader)
     return eeg_trainer

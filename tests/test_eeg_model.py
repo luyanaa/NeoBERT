@@ -99,12 +99,15 @@ def test_anchor_parameter_count():
     model = EEGNeoBERT(EEGModelConfig())
     count = sum(p.numel() for p in model.parameters())
 
-    assert 28.9e6 < count < 29.2e6
+    # Hybrid stem at patch_len=128 (locked recipe): 29.20M parameters.
+    assert 29.1e6 < count < 29.4e6
 
 
 def test_config_defaults_and_swiglu_width():
     config = EEGModelConfig()
 
+    assert config.patch_len == 128
+    assert config.stem_type == "hybrid"
     assert config.layer_types[:3] == ("t", "s", "t")
     assert [config.layer_types[i] for i in (3, 7, 11)] == ["f", "f", "f"]
     assert config.intermediate_width == 1200

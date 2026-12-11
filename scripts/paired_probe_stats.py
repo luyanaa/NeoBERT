@@ -50,16 +50,35 @@ def _load_rows(paths: Sequence[Path]) -> List[Dict[str, Any]]:
 
 def _paired(
     diffs: np.ndarray,
-) -> Tuple[float, float, float, float]:
-    """Return (mean diff, sd, t, two-sided p) with a normal approximation."""
+    n_boot: int = 10_000,
+    seed: int = 0,
+) -> Tuple[float, float, float, float, Tuple[float, float], float]:
+    """Paired statistics over subjects.
+
+    Returns (mean, sd, t, two-sided Student-t p, bootstrap 95% CI, sign-flip
+    permutation p).  The t distribution has n-1 degrees of freedom: with 21
+    subjects the normal approximation overstates significance for small n.
+    """
     n = int(diffs.size)
     mean = float(diffs.mean())
     sd = float(diffs.std(ddof=1))
     if n < 2 or sd == 0.0:
-        return mean, sd, float("nan"), float("nan")
+        return mean, sd, float("nan"), float("nan"), (mean, mean), float("nan")
     t = mean / (sd / math.sqrt(n))
-    p = math.erfc(abs(t) / math.sqrt(2))
-    return mean, sd, t, p
+    try:
+        from scipy import stats
+
+        p = float(2.0 * stats.t.sf(abs(t), df=n - 1))
+    except Exception:  # scipy unavailable: normal fallback, flagged by caller
+        p = math.erfc(abs(t) / math.sqrt(2))
+
+    rng = np.random.default_rng(seed)
+    boots = rng.choice(diffs, size=(n_boot, n), replace=True).mean(axis=1)
+    ci = (float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5)))
+    signs = rng.choice(np.array([-1.0, 1.0]), size=(n_boot, n))
+    perm = (signs * diffs).mean(axis=1)
+    p_perm = float((1 + int((np.abs(perm) >= abs(mean)).sum())) / (n_boot + 1))
+    return mean, sd, t, p, ci, p_perm
 
 
 def _wilcoxon(diffs: np.ndarray) -> Tuple[float, float]:
@@ -120,10 +139,11 @@ def _paired_table(
         diffs = np.array(
             [arm_scores[seed][s] - base_scores[seed][s] for s in shared]
         )
-        mean, sd, t, p = _paired(diffs)
+        mean, sd, t, p, ci, p_perm = _paired(diffs)
         per_seed.append(
             f"  seed {seed}: n={len(shared)} mean={mean * 100:+.2f}pp "
-            f"sd={sd * 100:.2f} t={t:.2f} p={p:.4f}"
+            f"sd={sd * 100:.2f} t={t:.2f} p_t={p:.4f} "
+            f"CI95=[{ci[0] * 100:+.2f}, {ci[1] * 100:+.2f}] p_perm={p_perm:.4f}"
         )
         subject_diffs.extend(diffs.tolist())
         paired_subjects.append(str(seed))
@@ -140,12 +160,13 @@ def _paired_table(
                 arm_scores[seed][s] - base_scores[seed][s]
             )
     diffs = np.array([float(np.mean(v)) for v in per_subject.values()])
-    mean, sd, t, p = _paired(diffs)
+    mean, sd, t, p, ci, p_perm = _paired(diffs)
     w_stat, w_p = _wilcoxon(diffs)
     header = (
         f"{arm} vs {baseline}: n_subjects={len(diffs)} seeds={len(seeds)} "
-        f"mean={mean * 100:+.2f}pp sd={sd * 100:.2f} t={t:.2f} p={p:.4f} "
-        f"wilcoxon p={w_p:.4f}"
+        f"mean={mean * 100:+.2f}pp sd={sd * 100:.2f} t={t:.2f} p_t={p:.4f} "
+        f"CI95=[{ci[0] * 100:+.2f}, {ci[1] * 100:+.2f}] "
+        f"p_perm={p_perm:.4f} wilcoxon p={w_p:.4f}"
     )
     return "\n".join([header] + per_seed), mean, p
 

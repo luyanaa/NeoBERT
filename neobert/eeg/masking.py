@@ -113,6 +113,7 @@ class EEGMasker(nn.Module):
         spatial_radius: float = 0.06,
         ratio_jitter: float = 0.0,
         channel_consistent: bool = False,
+        exact_coverage: bool = False,
         # EEGPT-style channel-context recipe: 12/58 context channels, 50% of
         # time windows fully masked, and 20% of the remaining target channels
         # reconstructed (pretrain/engine_pretraining.py:92-114).
@@ -155,6 +156,9 @@ class EEGMasker(nn.Module):
         # TSPulse channel_consistent_masking: force whole-time-block masks,
         # identical across channels.
         self.channel_consistent = bool(channel_consistent)
+        # Random span starts overlap, so a 50% budget lands at ~42% realized
+        # coverage.  Opt in to disjoint spans to hit the budget exactly.
+        self.exact_coverage = bool(exact_coverage)
         self.context_channels = int(context_channels)
         self.whole_time_prob = float(whole_time_prob)
         self.extra_target_ratio = float(extra_target_ratio)
@@ -197,6 +201,34 @@ class EEGMasker(nn.Module):
             raise ValueError("coords must be (channels, 4)")
         self.positions = coords.detach().float()[:, :3].to(self.probs.device)
 
+    def _disjoint_starts(
+        self, batch, times, span_len, num_spans, generator, device
+    ):
+        """Sample span starts that do not overlap (best effort, exact if it fits)."""
+        span_len = max(1, min(int(span_len), int(times)))
+        max_spans = max(1, int(times) // span_len)
+        num_spans = max(1, min(int(num_spans), max_spans))
+        starts = torch.empty(batch, num_spans, dtype=torch.long, device=device)
+        for b in range(batch):
+            chosen: list[int] = []
+            for slot in range(num_spans):
+                for _attempt in range(32):
+                    candidate = int(
+                        torch.randint(
+                            0, times - span_len + 1, (1,), device=device,
+                            generator=generator,
+                        ).item()
+                    )
+                    if all(
+                        candidate + span_len <= other
+                        or candidate >= other + span_len
+                        for other in chosen
+                    ):
+                        break
+                chosen.append(candidate)
+            starts[b] = torch.tensor(chosen, device=device)
+        return starts
+
     def _span_mask(self, batch, times, channels, ratio, generator, device):
         if ratio <= 0.0:
             return torch.zeros(
@@ -214,13 +246,18 @@ class EEGMasker(nn.Module):
         ]
         span_len = min(span_len, times)
         num_spans = max(1, int(round(ratio * times / span_len)))
-        starts = torch.randint(
-            0,
-            times - span_len + 1,
-            (batch, num_spans),
-            device=device,
-            generator=generator,
-        )
+        if self.exact_coverage:
+            starts = self._disjoint_starts(
+                batch, times, span_len, num_spans, generator, device
+            )
+        else:
+            starts = torch.randint(
+                0,
+                times - span_len + 1,
+                (batch, num_spans),
+                device=device,
+                generator=generator,
+            )
         index = torch.arange(times, device=device).view(1, 1, times)
         covered = (
             (index >= starts[..., None])
@@ -543,6 +580,9 @@ class EEGMasker(nn.Module):
         # Reset first: a previous channel-context batch must not leak its
         # sparse reconstruction support into a regular mask.
         self.last_reconstruct_mask = None
+        # Which strategy produced this batch (0 span, 1 channel, 2 bilateral,
+        # 3 spatial, None for the forced span / channel-context paths).
+        self.last_choice = None
         batch, times, channels = valid.shape
         device = valid.device
         if batch == 0 or times == 0 or channels == 0:
@@ -578,6 +618,7 @@ class EEGMasker(nn.Module):
             choice = torch.multinomial(
                 self.probs, batch, replacement=True, generator=generator
             )
+            self.last_choice = choice.detach().cpu()
             span = self._span_mask(
                 batch, times, channels, ratio, generator, device
             )

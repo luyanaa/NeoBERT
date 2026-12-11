@@ -19,7 +19,7 @@ import os
 import re
 import time
 from collections.abc import Mapping
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import torch
 from accelerate import Accelerator
@@ -760,8 +760,16 @@ def _as_dict(config: Any) -> dict:
     return dict(config)
 
 
-def build_trainer(cfg: Any, accelerator: Optional[Accelerator] = None) -> EEGTrainer:
-    """Construct model, objective, masker and optimizer from a config mapping."""
+def build_trainer(
+    cfg: Any,
+    accelerator: Optional[Accelerator] = None,
+    initial_state_hook: Optional[Callable[[nn.Module], None]] = None,
+) -> EEGTrainer:
+    """Construct model, objective, masker and optimizer from a config mapping.
+
+    ``initial_state_hook`` receives the freshly built online encoder before any
+    optimisation step, so callers can keep an init-matched control.
+    """
     model_cfg = _as_dict(_get(cfg, "model"))
     model_type = str(model_cfg.pop("model_type", "neobert")).lower()
     if model_type == "neobert":
@@ -770,6 +778,9 @@ def build_trainer(cfg: Any, accelerator: Optional[Accelerator] = None) -> EEGTra
         model = LUNAEGNeoBERT(EEGModelConfig(**model_cfg))
     else:
         raise ValueError("model.model_type must be 'neobert' or 'luna'")
+
+    if initial_state_hook is not None:
+        initial_state_hook(model)
 
     objective_cfg = _as_dict(_get(cfg, "objective"))
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
