@@ -382,9 +382,24 @@ def _epoch_tokens(
     patch_len: int,
     centres: torch.Tensor,
     target_sfreq: float = 256.0,
+    channel_subset: Optional[Sequence[str]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Preprocess one raw epoch (channels, samples) into (T, C, patch) tokens."""
+    """Preprocess one raw epoch (channels, samples) into (T, C, patch) tokens.
+
+    ``channel_subset`` selects channels *before* re-referencing, so a 19-channel
+    evaluation gets a 19-channel average reference instead of inheriting the
+    64-channel common mean.
+    """
     coords_t = torch.as_tensor(coords_xyz).float()
+    if channel_subset is not None:
+        lookup = {str(name).upper(): idx for idx, name in enumerate(ch_names)}
+        try:
+            indices = [lookup[str(name).upper()] for name in channel_subset]
+        except KeyError as exc:
+            raise ValueError(f"channel {exc} missing from montage") from None
+        signal_uv = np.asarray(signal_uv)[indices]
+        coords_t = coords_t[indices]
+        ch_names = [ch_names[i] for i in indices]
     rec = EEGRecord(
         signal=torch.from_numpy(np.ascontiguousarray(signal_uv)).float(),
         channel_names=list(ch_names),
@@ -506,6 +521,7 @@ def load_probe_dataset(
     epoch_seconds: float = 4.0,
     target_sfreq: float = 256.0,
     patch_len: int = 128,
+    channel_subset: Optional[Sequence[str]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
     """Load held-out subject Left/Right fist Motor Imagery epochs for frozen probe."""
     import mne
@@ -566,6 +582,7 @@ def load_probe_dataset(
                         patch_len,
                         centres,
                         target_sfreq=target_sfreq,
+                        channel_subset=channel_subset,
                     )
                     all_patches.append(patches)
                     all_coords.append(coords)
@@ -598,6 +615,7 @@ def load_rest_probe_dataset(
     target_sfreq: float = 256.0,
     patch_len: int = 128,
     max_epochs_per_run: int = 30,
+    channel_subset: Optional[Sequence[str]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
     """Eyes-open (run 1) vs eyes-closed (run 2) epochs: label 0=open, 1=closed.
 
@@ -652,6 +670,7 @@ def load_rest_probe_dataset(
                         patch_len,
                         centres,
                         target_sfreq=target_sfreq,
+                        channel_subset=channel_subset,
                     )
                     all_patches.append(patches)
                     all_coords.append(coords)
