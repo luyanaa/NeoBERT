@@ -122,10 +122,12 @@ def evaluate_trunk(
         out[scope] = {
             name: {
                 "mean": abl.evaluate_subject_grouped_probe(
-                    f["mean"], labels, subjects, n_folds=5, seed=probe_seed, reg_c=1.0
+                    f["mean"], labels, subjects, n_folds=5, seed=probe_seed,
+                    reg_c=1.0, return_oof=True,
                 ),
                 "spatial": abl.evaluate_subject_grouped_probe(
-                    f["spatial"], labels, subjects, n_folds=5, seed=probe_seed, reg_c=0.1
+                    f["spatial"], labels, subjects, n_folds=5, seed=probe_seed,
+                    reg_c=0.1, return_oof=True,
                 ),
             }
             for name, f in feats.items()
@@ -234,6 +236,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 - a["rest"]["last"]["spatial"]["balanced_accuracy_mean"]
             ) * 100
             lines.append(f"| {name} | {d_mi:+.2f} | {d_ec:+.2f} |")
+    if "64ch" in results["montages"] and "19ch" in results["montages"]:
+        import math
+
+        def _ba(counts):
+            n0, n1 = counts["n0"], counts["n1"]
+            if n0 == 0 or n1 == 0:
+                return None
+            return 0.5 * (counts["c0"] / n0 + counts["c1"] / n1)
+
+        print("\n[paired] per-subject 19ch - 64ch (same folds, same subjects)")
+        lines += ["", "| Arm | Probe | n | Δ (pp) | sd | t | p |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |"]
+        for name in checkpoints:
+            for scope, readout, kind, label in (
+                ("mi", "mid", "spatial", "MI mid"),
+                ("mi", "last", "spatial", "MI last"),
+                ("rest", "last", "spatial", "EC/EO last"),
+            ):
+                a = results["montages"]["64ch"][name][scope][readout][kind]["oof_subjects"]
+                b = results["montages"]["19ch"][name][scope][readout][kind]["oof_subjects"]
+                shared = sorted(set(a) & set(b))
+                diffs = []
+                for subject in shared:
+                    ba_a, ba_b = _ba(a[subject]), _ba(b[subject])
+                    if ba_a is not None and ba_b is not None:
+                        diffs.append(ba_b - ba_a)
+                if len(diffs) < 3:
+                    continue
+                arr = np.asarray(diffs)
+                mean = float(arr.mean())
+                sd = float(arr.std(ddof=1))
+                t = mean / (sd / math.sqrt(arr.size)) if sd else float("nan")
+                p = math.erfc(abs(t) / math.sqrt(2)) if sd else float("nan")
+                lines.append(
+                    f"| {name} | {label} | {arr.size} | {mean * 100:+.2f} | "
+                    f"{sd * 100:.2f} | {t:.2f} | {p:.4f} |"
+                )
+                print(f"  {name:22s} {label:10s} n={arr.size} Δ={mean*100:+.2f}pp "
+                      f"sd={sd*100:.2f} t={t:.2f} p={p:.4f}")
+
     table = "\n".join(lines)
     (args.work_dir / "cross_montage.md").write_text(table + "\n", encoding="utf-8")
     print("\n" + table)

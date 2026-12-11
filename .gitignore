@@ -175,3 +175,6 @@ logs/
 # Tracker
 src/wandb
 jobs/wandb
+
+# Local checkpoint downloads for offline evals
+checkpoints/
