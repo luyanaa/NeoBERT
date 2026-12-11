@@ -7,7 +7,10 @@ model:
 
   # 0.5 s patch @ 256 Hz (Δf ≈ 2 Hz within token; 30 time tokens per 15 s window).
   patch_len: 128
-  stem_type: linear
+  # Hybrid stem (linear + multi-scale conv + log-FFT).  Locked by the
+  # EEGMMIDB ablation: it is the only component that beat a matched random-init
+  # control on both MI and eyes-open/closed probes.
+  stem_type: hybrid
   patch_norm: false
 
   # Time RoPE wavelength span for 15 s windows (t in [-7.5, +7.5] s):
@@ -59,13 +62,18 @@ objective:
   visible_weight: 0.0
 
 masking:
-  # [1, 2, 4] patches at 0.5 s/patch = [0.5 s, 1.0 s, 2.0 s] masked spans.
-  span_choices: [1, 2, 4]
-  span_prob: 0.5
-  channel_prob: 0.3
-  bilateral_prob: 0.1
-  spatial_prob: 0.1
+  # Locked recipe: every mask is a full-channel 1.5-2.5 s block
+  # ([3, 4, 5] patches at 0.5 s/patch, ~50% coverage).  Mixing in channel or
+  # small-radius spatial masks lets the encoder interpolate a masked token from
+  # its visible neighbours at the same time index, which removes the gain over
+  # a random-init encoder (EEGMMIDB, 21 held-out subjects, p<1e-3).
+  span_choices: [3, 4, 5]
+  span_prob: 1.0
+  channel_prob: 0.0
+  bilateral_prob: 0.0
+  spatial_prob: 0.0
   spatial_radius: 0.06
+  channel_consistent: true
   context_channels: 0
 
 schedule:

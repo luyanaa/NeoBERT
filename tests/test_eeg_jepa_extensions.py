@@ -175,7 +175,17 @@ def test_15s_0p5s_configs_and_rope_wavelength_propagation():
     assert max_wl == pytest.approx(32.0)
     assert max_wl >= 2.0 * win_sec
 
-    assert list(pretrain_cfg["masking"]["span_choices"]) == [1, 2, 4]
+    # Locked recipe (EEGMMIDB hard-mask ablation): full-channel time blocks only.
+    masking = pretrain_cfg["masking"]
+    assert list(masking["span_choices"]) == [3, 4, 5]
+    assert float(masking["span_prob"]) == pytest.approx(1.0)
+    assert float(masking["channel_prob"]) == 0.0
+    assert float(masking["bilateral_prob"]) == 0.0
+    assert float(masking["spatial_prob"]) == 0.0
+    assert pretrain_cfg["model"]["stem_type"] == "hybrid"
+    objective = pretrain_cfg["objective"]
+    assert float(objective["sigreg_weight"]) == pytest.approx(0.05)
+    assert objective["sigreg_temporally_centered"] is True
     assert float(pretrain_cfg["data"]["max_hours_per_subject"]) == pytest.approx(2.0)
     assert 0.0 < float(pretrain_cfg["data"]["subject_alpha"]) < 1.0
 
