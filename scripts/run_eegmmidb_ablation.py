@@ -27,6 +27,7 @@ import copy
 import gc
 import json
 import math
+import random
 from pathlib import Path
 import sys
 import time
@@ -1161,6 +1162,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         arm_cfg["objective"].update(arm_spec["objective"])
         run_name = arm_name if len(seeds) == 1 else f"{arm_name}_seed{seed}"
         arm_cfg["trainer"]["output_dir"] = str(work_dir / "runs" / run_name)
+        # Make the seed a true replicate axis: model init, dropout and the masker
+        # all draw from global RNG state that earlier arms would otherwise shift.
+        torch.manual_seed(int(seed))
+        np.random.seed(int(seed))
+        random.seed(int(seed))
 
         print(f"\n=== Running {arm_name} (seed {seed}) ===")
         train_metrics: Dict[str, float] = {}
