@@ -554,13 +554,18 @@ def load_rest_probe_dataset(
                 if sfreq < 159.0:
                     continue
                 data_uv = (raw.get_data() * 1e6).astype(np.float32, copy=False)
-                n_epochs = min(max_epochs_per_run, data_uv.shape[-1] // epoch_samples)
+                # Slice on the native sample grid; preprocessing resamples to
+                # target_sfreq and truncates to epoch_samples there.
+                epoch_samples_raw = int(round(epoch_seconds * sfreq))
+                n_epochs = min(
+                    max_epochs_per_run, data_uv.shape[-1] // epoch_samples_raw
+                )
                 coords_xyz = _extract_coords_from_raw(raw)
                 ch_names = list(raw.ch_names)
                 for epoch_idx in range(n_epochs):
-                    start = epoch_idx * epoch_samples
+                    start = epoch_idx * epoch_samples_raw
                     patches, coords = _epoch_tokens(
-                        data_uv[:, start : start + epoch_samples],
+                        data_uv[:, start : start + epoch_samples_raw],
                         sfreq,
                         coords_xyz,
                         ch_names,
