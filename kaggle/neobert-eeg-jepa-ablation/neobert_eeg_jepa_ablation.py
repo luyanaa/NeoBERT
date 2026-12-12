@@ -23,8 +23,6 @@ LOG_FILE = "/kaggle/working/ablation_stdout.log"
 
 NUM_SUBJECTS = 105
 ARMS = "A0_random_init_hybrid_f0 A13_tc_sigreg_hybrid_hard_mask_f0"
-        "A11_tc_sigreg_hybrid_hard_mask_mixed "
-        "A12_tc_sigreg_hybrid_hard_mask_f1 A13_tc_sigreg_hybrid_hard_mask_f0")
 MAX_STEPS = 5000
 # Training seeds; probe folds stay fixed at --probe-seed 42.
 SEED_ARGS = ["--seeds", "42", "43", "44"]
