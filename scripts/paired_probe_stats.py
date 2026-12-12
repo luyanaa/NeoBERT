@@ -127,6 +127,7 @@ def _paired_table(
     baseline: str,
     arm_scores: Dict[int, Dict[str, float]],
     base_scores: Dict[int, Dict[str, float]],
+    ni_margin: Optional[float] = None,
 ) -> Tuple[str, float, float]:
     seeds = sorted(set(arm_scores) & set(base_scores))
     per_seed: List[str] = []
@@ -168,6 +169,15 @@ def _paired_table(
         f"CI95=[{ci[0] * 100:+.2f}, {ci[1] * 100:+.2f}] "
         f"p_perm={p_perm:.4f} wilcoxon p={w_p:.4f}"
     )
+    if ni_margin is not None:
+        rng = np.random.default_rng(1)
+        boots = rng.choice(diffs, size=(10_000, diffs.size), replace=True).mean(axis=1)
+        lower_one_sided = float(np.percentile(boots, 5.0)) * 100.0
+        passed = lower_one_sided > -abs(float(ni_margin))
+        header += (
+            f" | NI margin={ni_margin:.2f}pp lower95={lower_one_sided:+.2f}pp "
+            f"{'PASS' if passed else 'FAIL'}"
+        )
     return "\n".join([header] + per_seed), mean, p
 
 
@@ -184,6 +194,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scope", choices=["mi", "rest"], default="mi")
     parser.add_argument("--readout", choices=["last", "mid", "last2"], default="mid")
     parser.add_argument("--kind", choices=["spatial", "mean"], default="spatial")
+    parser.add_argument(
+        "--ni-margin",
+        type=float,
+        default=None,
+        help="Non-inferiority margin in percentage points; reports a one-sided "
+        "95%% lower bound for (arm - baseline) and pass/fail against -margin",
+    )
     return parser.parse_args(argv)
 
 
@@ -201,7 +218,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for arm in targets:
         collected = _collect(rows, arm, args.baseline, args.scope, args.readout, args.kind)
         table, _, _ = _paired_table(
-            arm, args.baseline, collected[arm], collected[args.baseline]
+            arm, args.baseline, collected[arm], collected[args.baseline],
+            ni_margin=args.ni_margin,
         )
         print(table)
     return 0

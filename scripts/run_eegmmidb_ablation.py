@@ -91,6 +91,15 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
         "train": False,
         "objective": {},
     },
+    # B0: step-0 control for the F0 layout (no full attention).
+    "A0_random_init_hybrid_f0": {
+        "train": False,
+        "model": {
+            "stem_type": "hybrid",
+        },
+        "layer_pattern": "f0",
+        "objective": {},
+    },
     "A0_random_init_hybrid_stem": {
         "train": False,
         "model": {
@@ -308,6 +317,85 @@ ABLATION_ARMS: Dict[str, Dict[str, Any]] = {
         "train": True,
         "model": {
             "stem_type": "hybrid",
+        },
+        "layer_pattern": "f0",
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    # LUNA latent-compression sweep on the F0 layout (B3-B5).
+    "A14_luna_f0_q8": {
+        "train": True,
+        "model": {
+            "model_type": "luna",
+            "stem_type": "hybrid",
+            "num_queries": 8,
+        },
+        "layer_pattern": "f0",
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A15_luna_f0_q16": {
+        "train": True,
+        "model": {
+            "model_type": "luna",
+            "stem_type": "hybrid",
+            "num_queries": 16,
+        },
+        "layer_pattern": "f0",
+        "masking": {
+            "span_choices": [3, 4, 5],
+            "span_prob": 1.0,
+            "channel_prob": 0.0,
+            "bilateral_prob": 0.0,
+            "spatial_prob": 0.0,
+            "channel_consistent": True,
+        },
+        "objective": {
+            "vicreg_weight": 0.0,
+            "sigreg_weight": 0.05,
+            "sigreg_temporally_centered": True,
+            "online_noise_sd": 0.0,
+            "online_offset_sd": 0.0,
+            "use_dict": False,
+            "dict_weight": 0.0,
+        },
+    },
+    "A16_luna_f0_q32": {
+        "train": True,
+        "model": {
+            "model_type": "luna",
+            "stem_type": "hybrid",
+            "num_queries": 32,
         },
         "layer_pattern": "f0",
         "masking": {
